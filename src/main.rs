@@ -38,7 +38,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use ratatui::prelude::*;
@@ -46,6 +49,7 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TRow, Tabl
 use serde_json::{json, Value};
 
 const REMOTE_POLL: Duration = Duration::from_secs(10);
+const REMOTE_DONE_POLL: Duration = Duration::from_secs(1);
 const LOCAL_FALLBACK_POLL: Duration = Duration::from_secs(3);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const PREVIEW_REFRESH: Duration = Duration::from_secs(2);
@@ -61,6 +65,7 @@ struct Pane {
     title: String,
     agent: Option<String>,
     status: String,
+    pinned: bool,
     cwd: String,
     focused: bool,
 }
@@ -101,7 +106,7 @@ struct Machine {
     name: String,
     remote: bool,
     load: Load,
-    stale: bool, // data came from the on-disk cache, not a live fetch
+    stale: bool, // cached snapshot or last live refresh failed
     workspaces: Vec<Workspace>,
     focused_workspace: String,
     focused_pane: String,
@@ -130,7 +135,7 @@ impl Machine {
     }
 }
 
-fn parse_snapshot(snap: &Value, name: &str, remote: bool) -> Machine {
+fn parse_snapshot(snap: &Value, name: &str, remote: bool, native: bool) -> Machine {
     let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
 
@@ -144,6 +149,15 @@ fn parse_snapshot(snap: &Value, name: &str, remote: bool) -> Machine {
         tab_numbers.insert(s(t, "tab_id"), n(t, "number"));
     }
 
+    let native_agents: HashMap<&str, &Value> = snap
+        .get("agents")
+        .filter(|_| native)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|agent| Some((agent.get("pane_id")?.as_str()?, agent)))
+        .collect();
+
     let mut panes_by_ws: HashMap<String, Vec<Pane>> = HashMap::new();
     for p in snap
         .get("panes")
@@ -154,17 +168,27 @@ fn parse_snapshot(snap: &Value, name: &str, remote: bool) -> Machine {
         if is_ignored_pane(p) {
             continue;
         }
+        let pane_id = s(p, "pane_id");
         let agent = p.get("agent").and_then(Value::as_str).map(str::to_string);
-        let raw_status = s(p, "agent_status");
-        let status = if agent.is_some() {
-            if raw_status.is_empty() {
-                "unknown".into()
-            } else {
-                raw_status
-            }
-        } else {
-            "shell".into()
+        let native_agent = native_agents.get(pane_id.as_str());
+        // Native's sidebar acknowledges the first snapshot as its baseline.
+        // Restored HC agents can report raw Done with both sequences still zero.
+        let baseline_done = native_agent.is_some_and(|a| {
+            a.get("completion_seq").and_then(Value::as_u64) == Some(0)
+                && a.get("state_change_seq").and_then(Value::as_u64) == Some(0)
+        });
+        let status = match (
+            agent.is_some(),
+            p.get("agent_status").and_then(Value::as_str),
+        ) {
+            (false, _) => "shell",
+            (true, None | Some("")) => "unknown",
+            (true, Some("done")) if baseline_done => "idle",
+            (true, Some(status)) => status,
         };
+        let pinned = native
+            && (p.pointer("/tokens/herdr-pin").is_some()
+                || native_agent.is_some_and(|a| a.pointer("/tokens/herdr-pin").is_some()));
         let title = ["terminal_title_stripped", "label", "terminal_title"]
             .iter()
             .map(|k| s(p, k))
@@ -172,12 +196,13 @@ fn parse_snapshot(snap: &Value, name: &str, remote: bool) -> Machine {
             .unwrap_or_else(|| "terminal".into());
         let tab_id = s(p, "tab_id");
         let pane = Pane {
-            pane_id: s(p, "pane_id"),
+            pane_id,
             tab_number: *tab_numbers.get(&tab_id).unwrap_or(&0),
             tab_id,
             title,
             agent,
-            status,
+            status: status.into(),
+            pinned,
             cwd: s(p, "cwd"),
             focused: p.get("focused").and_then(Value::as_bool).unwrap_or(false),
         };
@@ -325,7 +350,12 @@ fn herdr_cmd(machine: Option<&str>, args: &[&str]) -> Result<String, String> {
 fn load_local() -> Result<Machine, String> {
     let r = socket_call("session.snapshot", json!({}))?;
     let snap = r.get("snapshot").ok_or("no snapshot in response")?;
-    Ok(parse_snapshot(snap, "Local", false))
+    Ok(parse_snapshot(
+        snap,
+        "Local",
+        false,
+        app_name() == "herdr-native",
+    ))
 }
 
 /// `herdr machine list` -> (profile id, name) of enabled saved machines (TSV:
@@ -466,10 +496,14 @@ fn is_ignored_pane(p: &Value) -> bool {
     sidebar_tokens || (cwd.contains("/plugins/") && cwd.ends_with("/herdr-sidebar"))
 }
 
+fn remote_cache_path(name: &str) -> PathBuf {
+    cache_dir().join(format!("{name}.json"))
+}
+
 fn read_cached_remote(name: &str) -> Option<Machine> {
-    let bytes = fs::read(cache_dir().join(format!("{name}.json"))).ok()?;
+    let bytes = fs::read(remote_cache_path(name)).ok()?;
     let snap = serde_json::from_slice::<Value>(&bytes).ok()?;
-    let mut m = parse_snapshot(&snap, name, true);
+    let mut m = parse_snapshot(&snap, name, true, app_name() == "herdr-native");
     m.stale = true;
     Some(m)
 }
@@ -882,23 +916,25 @@ fn local_watcher(tx: mpsc::Sender<Msg>) {
     }
 }
 
-/// One per saved machine: cached snapshot first, then live fetches on a timer.
-fn remote_watcher(name: String, tx: mpsc::Sender<Msg>) {
-    let cache = cache_dir().join(format!("{name}.json"));
-    if let Ok(bytes) = fs::read(&cache) {
-        if let Ok(snap) = serde_json::from_slice::<Value>(&bytes) {
-            let mut m = parse_snapshot(&snap, &name, true);
-            m.stale = true;
-            if tx
-                .send(Msg::Remote {
-                    name: name.clone(),
-                    result: Ok(m),
-                    stale: true,
-                })
-                .is_err()
-            {
-                return;
-            }
+/// Publish the cached tree, then poll for live updates. Entering Done wakes
+/// the watcher immediately because viewing a pane can clear its completion.
+fn remote_watcher(
+    name: String,
+    tx: mpsc::Sender<Msg>,
+    done_rx: mpsc::Receiver<bool>,
+    mut showing_done: bool,
+) {
+    let cache = remote_cache_path(&name);
+    if let Some(machine) = read_cached_remote(&name) {
+        if tx
+            .send(Msg::Remote {
+                name: name.clone(),
+                result: Ok(machine),
+                stale: true,
+            })
+            .is_err()
+        {
+            return;
         }
     }
     loop {
@@ -909,7 +945,7 @@ fn remote_watcher(name: String, tx: mpsc::Sender<Msg>) {
                     let _ = fs::rename(&tmp, &cache);
                 }
             }
-            parse_snapshot(&snap, &name, true)
+            parse_snapshot(&snap, &name, true, app_name() == "herdr-native")
         });
         if tx
             .send(Msg::Remote {
@@ -921,7 +957,18 @@ fn remote_watcher(name: String, tx: mpsc::Sender<Msg>) {
         {
             return;
         }
-        thread::sleep(REMOTE_POLL);
+        let interval = if showing_done {
+            REMOTE_DONE_POLL
+        } else {
+            REMOTE_POLL
+        };
+        match done_rx.recv_timeout(interval) {
+            Ok(enabled) => {
+                showing_done = done_rx.try_iter().last().unwrap_or(enabled);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
@@ -993,6 +1040,14 @@ enum Filter {
 }
 
 impl Filter {
+    const ORDER: [Self; 5] = [
+        Self::All,
+        Self::Done,
+        Self::Idle,
+        Self::Blocked,
+        Self::Working,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             Filter::All => "all",
@@ -1002,34 +1057,40 @@ impl Filter {
             Filter::Done => "done",
         }
     }
-    fn from_label(s: &str) -> Option<Filter> {
-        [
-            Filter::All,
-            Filter::Blocked,
-            Filter::Working,
-            Filter::Idle,
-            Filter::Done,
-        ]
-        .into_iter()
-        .find(|f| f.label() == s)
+    fn title(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Done => "Done",
+            Self::Idle => "Wait",
+            Self::Blocked => "Block",
+            Self::Working => "Working",
+        }
     }
-    fn accepts(self, p: &Pane) -> bool {
+    fn from_label(s: &str) -> Option<Filter> {
+        Self::ORDER.into_iter().find(|f| f.label() == s)
+    }
+    fn cycle(self, backwards: bool) -> Self {
+        let index = Self::ORDER
+            .iter()
+            .position(|&filter| filter == self)
+            .unwrap();
+        let count = Self::ORDER.len();
+        let step = if backwards { count - 1 } else { 1 };
+        Self::ORDER[(index + step) % count]
+    }
+    fn accepts(self, p: &Pane, machine: &Machine) -> bool {
         match self {
             Filter::All => true,
             Filter::Blocked => p.status == "blocked",
             Filter::Working => p.status == "working",
             Filter::Idle => p.status == "idle",
-            Filter::Done => p.status == "done",
+            Filter::Done => !machine.stale && !p.pinned && p.status == "done",
         }
     }
 }
 
 #[derive(Clone, Debug)]
 enum Row {
-    Machine {
-        m: usize,
-        collapsed: bool,
-    },
     Workspace {
         m: usize,
         w: usize,
@@ -1056,14 +1117,9 @@ enum Row {
     },
 }
 
-/// "gx10 · QM › " / "QM › " — context shown before the title in search mode;
-/// the fuzzy match runs over prefix + title so workspace names count too.
-fn pane_prefix(m: &Machine, w: &Workspace) -> String {
-    if m.remote {
-        format!("{} · {} › ", m.name, w.label)
-    } else {
-        format!("{} › ", w.label)
-    }
+/// Use the same searchable prefix for matching and drawing.
+fn pane_prefix(w: &Workspace) -> String {
+    format!("{} › ", w.label)
 }
 
 struct Preview {
@@ -1076,23 +1132,23 @@ struct Preview {
 
 struct App {
     machines: Vec<Machine>,
+    machine_tab: usize,
     branches: HashMap<String, Option<String>>, // cwd -> branch
     branches_pending: HashSet<String>,
     matcher: SkimMatcherV2,
     live: bool,
     query: String,
-    searching: bool,       // insert (search) mode vs normal mode
-    help: bool,            // `?` overlay
-    pending: Option<char>, // first key of `gg` / `z?`
-    page_rows: usize,      // visible rows in the tree, set by draw()
+    help: bool,       // `?` overlay
+    page_rows: usize, // visible rows in the tree, set by draw()
     filter: Filter,
+    remote_done: Vec<mpsc::Sender<bool>>,
     collapsed: HashSet<String>, // row keys of folded machines / workspaces
     rows: Vec<Row>,
     selected: Option<usize>,
     table: TableState,
     message: Option<String>,
     recency: Vec<WsRef>,
-    alternate: Option<WsRef>,             // the "last" workspace for ' / Tab
+    alternate: Option<WsRef>,             // the "last" workspace for Ctrl-O
     initial_pending: bool,                // alternate not visible yet (machine still loading)
     user_moved: bool,                     // cursor touched by the user; stop auto-placement
     here_machine: String,                 // machine the herdr TUI is showing (see viewed_machine)
@@ -1147,8 +1203,38 @@ impl App {
         (!idx.is_empty()).then(|| (key.clone(), idx))
     }
 
+    fn set_machine(&mut self, tab: usize) {
+        if tab >= self.machines.len() || tab == self.machine_tab {
+            return;
+        }
+        if self.filter == Filter::Done {
+            self.set_done_polling(self.machine_tab, false);
+            self.set_done_polling(tab, true);
+        }
+        self.machine_tab = tab;
+        self.table = TableState::default();
+        self.selected = None;
+        self.initial_pending = false;
+        self.user_moved = true;
+        self.preview.changed_at = Instant::now();
+        self.rebuild();
+        if let Some(row) = self.focused_pane_row(tab) {
+            self.select(Some(row));
+        }
+    }
+
+    fn set_done_polling(&self, tab: usize, enabled: bool) {
+        if let Some(watcher) = tab.checked_sub(1).and_then(|i| self.remote_done.get(i)) {
+            let _ = watcher.send(enabled);
+        }
+    }
+
     /// Status filter is remembered across launches (~/.cache/herdr/goto/filter).
     fn set_filter(&mut self, f: Filter) {
+        let showing_done = f == Filter::Done;
+        if showing_done != (self.filter == Filter::Done) {
+            self.set_done_polling(self.machine_tab, showing_done);
+        }
         self.filter = f;
         save_filter_pref(f);
         self.rebuild();
@@ -1169,9 +1255,6 @@ impl App {
     }
 
     // ---- keys identifying rows across rebuilds
-    fn machine_key(&self, m: usize) -> String {
-        format!("m:{}", self.machines[m].name)
-    }
     fn ws_key(&self, m: usize, w: usize) -> String {
         format!(
             "w:{}/{}",
@@ -1180,7 +1263,6 @@ impl App {
     }
     fn row_key(&self, r: &Row) -> String {
         match r {
-            Row::Machine { m, .. } => self.machine_key(*m),
             Row::Workspace { m, w, .. } => self.ws_key(*m, *w),
             Row::Pane { m, w, p, .. } => {
                 format!(
@@ -1192,85 +1274,79 @@ impl App {
         }
     }
 
-    fn rebuild(&mut self) {
-        let prev = self
-            .selected
+    fn selection_key(&self) -> Option<String> {
+        self.selected
             .and_then(|i| self.rows.get(i))
-            .map(|r| self.row_key(r));
+            .map(|r| self.row_key(r))
+    }
+
+    fn rebuild(&mut self) {
+        self.rebuild_with_selection(self.selection_key());
+    }
+
+    fn rebuild_with_selection(&mut self, previous: Option<String>) {
         self.rows = if self.query.is_empty() {
             self.tree_rows()
         } else {
             self.search_rows()
         };
-        self.selected = prev
-            .and_then(|k| self.rows.iter().position(|r| self.row_key(r) == k))
-            .or_else(|| (!self.rows.is_empty()).then_some(0));
-        self.table.select(self.selected);
+        self.select(
+            previous
+                .and_then(|key| self.position_of_key(&key))
+                .or_else(|| (!self.rows.is_empty()).then_some(0)),
+        );
     }
 
-    /// Normal view: machine > workspace > pane, filtered by status, foldable.
+    /// Browsing shows the selected machine's workspaces and panes.
     fn tree_rows(&self) -> Vec<Row> {
         let mut rows = vec![];
-        for (mi, m) in self.machines.iter().enumerate() {
-            let m_collapsed = self.collapsed.contains(&self.machine_key(mi));
-            let mut ws_rows: Vec<Row> = vec![];
-            for (wi, w) in m.workspaces.iter().enumerate() {
-                let visible: Vec<usize> = w
-                    .panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| self.filter.accepts(p))
-                    .map(|(i, _)| i)
-                    .collect();
-                if visible.is_empty() && self.filter != Filter::All {
-                    continue;
-                }
-                let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
-                ws_rows.push(Row::Workspace {
+        let mi = self.machine_tab;
+        let machine = &self.machines[mi];
+        for (wi, workspace) in machine.workspaces.iter().enumerate() {
+            let visible: Vec<usize> = workspace
+                .panes
+                .iter()
+                .enumerate()
+                .filter(|(_, pane)| self.filter.accepts(pane, machine))
+                .map(|(i, _)| i)
+                .collect();
+            if visible.is_empty() && self.filter != Filter::All {
+                continue;
+            }
+            let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
+            rows.push(Row::Workspace {
+                m: mi,
+                w: wi,
+                collapsed,
+                shown: visible.len(),
+            });
+            if collapsed {
+                continue;
+            }
+            let closed = (self.filter == Filter::All)
+                .then(|| self.closed_worktrees_for(mi, wi))
+                .flatten();
+            let count = visible.len();
+            for (i, pi) in visible.into_iter().enumerate() {
+                rows.push(Row::Pane {
                     m: mi,
                     w: wi,
-                    collapsed,
-                    shown: visible.len(),
+                    p: pi,
+                    last: i + 1 == count && closed.is_none(),
+                    hits: vec![],
                 });
-                if collapsed {
-                    continue;
-                }
-                let closed = if self.filter == Filter::All {
-                    self.closed_worktrees_for(mi, wi)
-                } else {
-                    None
-                };
-                let n = visible.len();
-                for (k, pi) in visible.into_iter().enumerate() {
-                    ws_rows.push(Row::Pane {
+            }
+            if let Some((repo, idx)) = closed {
+                let count = idx.len();
+                for (i, worktree) in idx.into_iter().enumerate() {
+                    rows.push(Row::Worktree {
                         m: mi,
                         w: wi,
-                        p: pi,
-                        last: k + 1 == n && closed.is_none(),
+                        repo: repo.clone(),
+                        i: worktree,
+                        last: i + 1 == count,
                         hits: vec![],
                     });
-                }
-                if let Some((repo, idx)) = closed {
-                    let n = idx.len();
-                    for (k, i) in idx.into_iter().enumerate() {
-                        ws_rows.push(Row::Worktree {
-                            m: mi,
-                            w: wi,
-                            repo: repo.clone(),
-                            i,
-                            last: k + 1 == n,
-                            hits: vec![],
-                        });
-                    }
-                }
-            }
-            if !ws_rows.is_empty() || self.filter == Filter::All || !matches!(m.load, Load::Ready) {
-                rows.push(Row::Machine {
-                    m: mi,
-                    collapsed: m_collapsed,
-                });
-                if !m_collapsed {
-                    rows.extend(ws_rows);
                 }
             }
         }
@@ -1283,52 +1359,54 @@ impl App {
     fn search_rows(&self) -> Vec<Row> {
         let q = self.query.as_str();
         let mut hits: Vec<(i64, usize, Row)> = vec![];
-        for (mi, m) in self.machines.iter().enumerate() {
-            for (wi, w) in m.workspaces.iter().enumerate() {
-                for (pi, p) in w.panes.iter().enumerate() {
-                    if !self.filter.accepts(p) {
-                        continue;
-                    }
-                    let label = format!("{}{}", pane_prefix(m, w), p.title);
-                    let scored = self.matcher.fuzzy_indices(&label, q).or_else(|| {
-                        let meta =
-                            format!("{} {}", p.agent.as_deref().unwrap_or("terminal"), p.status);
-                        self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
-                    });
-                    if let Some((score, idx)) = scored {
+        let mi = self.machine_tab;
+        let m = &self.machines[mi];
+        for (wi, w) in m.workspaces.iter().enumerate() {
+            for (pi, p) in w.panes.iter().enumerate() {
+                if !self.filter.accepts(p, m) {
+                    continue;
+                }
+                let label = format!("{}{}", pane_prefix(w), p.title);
+                let scored = self.matcher.fuzzy_indices(&label, q).or_else(|| {
+                    let meta = format!("{} {}", p.agent.as_deref().unwrap_or("terminal"), p.status);
+                    self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
+                });
+                if let Some((score, idx)) = scored {
+                    let order = hits.len();
+                    hits.push((
+                        score,
+                        order,
+                        Row::Pane {
+                            m: mi,
+                            w: wi,
+                            p: pi,
+                            last: true,
+                            hits: idx,
+                        },
+                    ));
+                }
+            }
+            if let Some((repo, idx)) = (self.filter == Filter::All)
+                .then(|| self.closed_worktrees_for(mi, wi))
+                .flatten()
+            {
+                for i in idx {
+                    let t = self.worktree(&repo, i);
+                    let label = format!("{}⎇ {}", pane_prefix(w), t.branch);
+                    if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
                         let order = hits.len();
                         hits.push((
                             score,
                             order,
-                            Row::Pane {
+                            Row::Worktree {
                                 m: mi,
                                 w: wi,
-                                p: pi,
+                                repo: repo.clone(),
+                                i,
                                 last: true,
-                                hits: idx,
+                                hits: h,
                             },
                         ));
-                    }
-                }
-                if let Some((repo, idx)) = self.closed_worktrees_for(mi, wi) {
-                    for i in idx {
-                        let t = self.worktree(&repo, i);
-                        let label = format!("{}⎇ {}", pane_prefix(m, w), t.branch);
-                        if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
-                            let order = hits.len();
-                            hits.push((
-                                score,
-                                order,
-                                Row::Worktree {
-                                    m: mi,
-                                    w: wi,
-                                    repo: repo.clone(),
-                                    i,
-                                    last: true,
-                                    hits: h,
-                                },
-                            ));
-                        }
                     }
                 }
             }
@@ -1347,33 +1425,10 @@ impl App {
         self.rows.iter().position(|r| self.row_key(r) == key)
     }
 
-    /// Row of the pane currently focused in the local herdr session.
-    fn focused_pane_row(&self) -> Option<usize> {
-        let m = self
-            .machines
-            .iter()
-            .find(|m| m.name == self.here_machine)
-            .or_else(|| self.machines.iter().find(|m| !m.remote))?;
-        self.position_of_key(&format!("p:{}/{}", m.name, m.focused_pane))
-    }
-
-    /// Fallback cursor when the last/focused workspace is hidden (status
-    /// filter, folding): the first visible entry on the machine the TUI shows,
-    /// never an arbitrary row on another machine.
-    fn here_machine_row(&self) -> Option<usize> {
-        let hm = self
-            .machines
-            .iter()
-            .position(|m| m.name == self.here_machine)?;
-        let mut header = None;
-        for (i, row) in self.rows.iter().enumerate() {
-            match row {
-                Row::Pane { m, .. } | Row::Workspace { m, .. } if *m == hm => return Some(i),
-                Row::Machine { m, .. } if *m == hm => header = Some(i),
-                _ => {}
-            }
-        }
-        header
+    /// Find the focused pane if it is visible in the current results.
+    fn focused_pane_row(&self, tab: usize) -> Option<usize> {
+        let machine = &self.machines[tab];
+        self.position_of_key(&format!("p:{}/{}", machine.name, machine.focused_pane))
     }
 
     /// First row belonging to workspace `r`: its first pane, or the header if
@@ -1392,28 +1447,21 @@ impl App {
         }
     }
 
-    /// Land on the last-used workspace, or on the focused pane until that
-    /// workspace's machine has loaded (retried from `apply`).
+    /// Prefer a recent workspace on this tab, then the focused pane.
     fn select_initial(&mut self) {
         if self.user_moved {
             self.initial_pending = false;
             return;
         }
-        let alt = self
+        let machine = &self.machines[self.machine_tab];
+        self.initial_pending = machine.stale || matches!(machine.load, Load::Loading);
+        if let Some(row) = self
             .alternate
-            .clone()
-            .and_then(|a| self.workspace_entry_row(&a));
-        self.initial_pending = alt.is_none()
-            && self.alternate.as_ref().is_some_and(|a| {
-                self.machines
-                    .iter()
-                    .any(|m| m.name == a.machine && !matches!(m.load, Load::Failed(_)))
-            });
-        let i = alt
-            .or_else(|| self.focused_pane_row())
-            .or_else(|| self.here_machine_row());
-        if i.is_some() {
-            self.select(i);
+            .as_ref()
+            .and_then(|alt| self.workspace_entry_row(alt))
+            .or_else(|| self.focused_pane_row(self.machine_tab))
+        {
+            self.select(Some(row));
         }
     }
 
@@ -1443,15 +1491,25 @@ impl App {
         }
     }
 
-    /// ' / Tab: bounce between the last-used workspace and where focus is now.
+    /// Bounce between the last-used workspace and where focus is now.
     fn jump_alternate(&mut self) {
         let Some(alt) = self.alternate.clone() else {
             self.message = Some("no previous workspace".into());
             return;
         };
         let in_alt = matches!(self.current_ws(), Some(r) if r == alt);
+        let name = if in_alt {
+            &self.here_machine
+        } else {
+            &alt.machine
+        };
+        let Some(tab) = self.machines.iter().position(|m| &m.name == name) else {
+            self.message = Some("previous machine is unavailable".into());
+            return;
+        };
+        self.set_machine(tab);
         let target = if in_alt {
-            self.focused_pane_row()
+            self.focused_pane_row(tab)
         } else {
             self.workspace_entry_row(&alt)
         };
@@ -1481,22 +1539,6 @@ impl App {
         ));
     }
 
-    /// H / M / L: top, middle, bottom of the visible viewport.
-    fn select_viewport(&mut self, which: char) {
-        if self.rows.is_empty() {
-            return;
-        }
-        let top = self.table.offset();
-        let bottom = (top + self.page_rows)
-            .saturating_sub(1)
-            .min(self.rows.len() - 1);
-        self.select(Some(match which {
-            'H' => top,
-            'L' => bottom,
-            _ => (top + bottom) / 2,
-        }));
-    }
-
     fn select_edge(&mut self, first: bool) {
         if self.rows.is_empty() {
             return;
@@ -1504,7 +1546,7 @@ impl App {
         self.select(Some(if first { 0 } else { self.rows.len() - 1 }));
     }
 
-    /// [ / ]: previous / next workspace header.
+    /// Select the previous or next workspace header.
     fn move_workspace(&mut self, delta: i32) {
         let ws_rows: Vec<usize> = self
             .rows
@@ -1541,17 +1583,7 @@ impl App {
         self.rebuild();
     }
 
-    fn fold_key_at(&self, i: usize) -> Option<String> {
-        match self.rows.get(i)? {
-            Row::Machine { m, .. } => Some(self.machine_key(*m)),
-            Row::Workspace { m, w, .. } | Row::Pane { m, w, .. } | Row::Worktree { m, w, .. } => {
-                Some(self.ws_key(*m, *w))
-            }
-        }
-    }
-
-    /// h: pane -> its workspace header; open header -> fold; folded workspace
-    /// -> its machine row.
+    /// Select the parent workspace or collapse an open workspace.
     fn tree_left(&mut self) {
         let Some(i) = self.selected else { return };
         match self.rows[i].clone() {
@@ -1565,21 +1597,11 @@ impl App {
                 collapsed: false,
                 ..
             } => self.toggle_fold(self.ws_key(m, w)),
-            Row::Workspace {
-                m, collapsed: true, ..
-            } => {
-                let k = self.machine_key(m);
-                self.select(self.position_of_key(&k));
-            }
-            Row::Machine {
-                m,
-                collapsed: false,
-            } => self.toggle_fold(self.machine_key(m)),
-            Row::Machine { .. } => {}
+            Row::Workspace { .. } => {}
         }
     }
 
-    /// l: folded header -> unfold; open header -> first child.
+    /// Folded header -> unfold; open header -> first child.
     fn tree_right(&mut self) {
         let Some(i) = self.selected else { return };
         match self.rows[i].clone() {
@@ -1589,65 +1611,12 @@ impl App {
                 collapsed: true,
                 ..
             } => self.toggle_fold(self.ws_key(m, w)),
-            Row::Machine { m, collapsed: true } => self.toggle_fold(self.machine_key(m)),
-            Row::Workspace { .. } | Row::Machine { .. } => {
+            Row::Workspace { .. } => {
                 if i + 1 < self.rows.len() {
                     self.select(Some(i + 1));
                 }
             }
             Row::Pane { .. } | Row::Worktree { .. } => {}
-        }
-    }
-
-    fn fold_all(&mut self, collapse: bool) {
-        self.collapsed.clear();
-        if collapse {
-            for (mi, m) in self.machines.iter().enumerate() {
-                for wi in 0..m.workspaces.len() {
-                    self.collapsed.insert(self.ws_key(mi, wi));
-                }
-            }
-        }
-        // land on the workspace header of whatever was selected
-        let key = self.selected.and_then(|i| self.fold_key_at(i));
-        self.rebuild();
-        if let Some(k) = key {
-            if let Some(i) = self.position_of_key(&k) {
-                self.select(Some(i));
-            }
-        }
-    }
-
-    fn z_command(&mut self, c: char) {
-        let Some(i) = self.selected else { return };
-        match c {
-            'a' | 'o' | 'c' => {
-                let Some(k) = self.fold_key_at(i) else { return };
-                let is_closed = self.collapsed.contains(&k);
-                match c {
-                    'a' => self.toggle_fold(k.clone()),
-                    'o' if is_closed => self.toggle_fold(k.clone()),
-                    'c' if !is_closed => self.toggle_fold(k.clone()),
-                    _ => return,
-                }
-                if let Some(j) = self.position_of_key(&k) {
-                    if matches!(
-                        self.rows[j],
-                        Row::Workspace {
-                            collapsed: true,
-                            ..
-                        } | Row::Machine {
-                            collapsed: true,
-                            ..
-                        }
-                    ) {
-                        self.select(Some(j));
-                    }
-                }
-            }
-            'M' => self.fold_all(true),
-            'R' => self.fold_all(false),
-            _ => {}
         }
     }
 
@@ -1671,12 +1640,7 @@ impl App {
                     ws: self.machines[*m].workspaces[*w].workspace_id.clone(),
                 })
             }
-            Row::Machine { .. } => None,
         }
-    }
-
-    fn total_panes(&self) -> usize {
-        self.machines.iter().map(Machine::pane_count).sum()
     }
 
     // ---- background plumbing
@@ -1753,31 +1717,41 @@ impl App {
     fn apply(&mut self, msg: Msg, tx: &mpsc::Sender<Msg>) {
         match msg {
             Msg::Local(m) => {
-                if let Some(slot) = self.machines.iter_mut().find(|x| !x.remote) {
-                    *slot = m;
-                }
+                let previous = self.selection_key();
+                self.machines[0] = m;
                 self.request_branches(tx);
                 self.request_worktrees();
-                self.rebuild();
+                if self.machine_tab == 0 {
+                    self.rebuild_with_selection(previous);
+                }
             }
             Msg::Remote {
                 name,
                 result,
                 stale,
             } => {
-                if let Some(slot) = self.machines.iter_mut().find(|x| x.name == name) {
-                    match result {
-                        // never let a cached snapshot overwrite live data
-                        Ok(_) if stale && !slot.stale && matches!(slot.load, Load::Ready) => {}
-                        Ok(m) => *slot = m,
-                        Err(e) => slot.load = Load::Failed(e),
+                let Some(tab) = self.machines.iter().position(|m| m.name == name) else {
+                    return;
+                };
+                let current = tab == self.machine_tab;
+                let previous = current.then(|| self.selection_key()).flatten();
+                let slot = &mut self.machines[tab];
+                match result {
+                    // Never let a cached snapshot overwrite live data.
+                    Ok(_) if stale && !slot.stale && matches!(slot.load, Load::Ready) => return,
+                    Ok(m) => *slot = m,
+                    Err(e) => {
+                        slot.stale |= matches!(slot.load, Load::Ready);
+                        slot.load = Load::Failed(e);
                     }
                 }
-                self.rebuild();
+                if current {
+                    self.rebuild_with_selection(previous);
+                }
                 if name == self.here_machine && !stale {
                     self.refresh_here();
                 }
-                if self.initial_pending {
+                if current && self.initial_pending {
                     self.select_initial();
                 }
             }
@@ -1792,9 +1766,12 @@ impl App {
                 self.preview.cache.insert(key, (Instant::now(), text));
             }
             Msg::Worktrees { repos, ws_repo } => {
+                let previous = self.selection_key();
                 self.repos = repos;
                 self.ws_repo = ws_repo;
-                self.rebuild();
+                if self.machine_tab == 0 {
+                    self.rebuild_with_selection(previous);
+                }
             }
         }
     }
@@ -1849,71 +1826,166 @@ fn highlighted(
 }
 
 /// Worst agent status in a workspace, for folded headers.
-fn summary_status(panes: &[Pane]) -> Option<&str> {
+fn summary_status<'a>(panes: impl Iterator<Item = &'a Pane> + Clone) -> Option<&'static str> {
     ["blocked", "working", "done", "idle"]
         .into_iter()
-        .find(|s| panes.iter().any(|p| p.status == *s))
+        .find(|s| panes.clone().any(|p| p.status == *s))
 }
 
-fn draw(f: &mut Frame, app: &mut App) {
+#[derive(Default)]
+struct MouseLayout {
+    machines: Vec<(usize, Rect)>,
+    groups: Vec<(Filter, Rect)>,
+    tree: Rect,
+}
+
+fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
     // no frame: a one-cell blank margin all around instead of a titled border
     let inner = f.area().inner(Margin::new(1, 1));
 
     let chunks = Layout::vertical([
+        Constraint::Length(1), // machines
+        Constraint::Length(1), // status groups
         Constraint::Length(1), // search
-        Constraint::Length(1), // spacer
         Constraint::Min(1),    // tree (+ preview)
-        Constraint::Length(3), // status + cwd + help
+        Constraint::Length(3), // selection, cwd, shortcuts
     ])
     .split(inner);
-
     let (tree_area, preview_area) = if app.preview.on && inner.width >= 80 {
-        let h = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
-            .split(chunks[2]);
-        (h[0], Some(h[1]))
+        let columns = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(chunks[3]);
+        (columns[0], Some(columns[1]))
     } else {
-        (chunks[2], None)
+        (chunks[3], None)
     };
     app.page_rows = tree_area.height.max(1) as usize;
-    app.preview.lines = preview_area.map_or(0, |a| a.height.saturating_sub(2).max(1) as usize);
-
+    app.preview.lines =
+        preview_area.map_or(0, |area| area.height.saturating_sub(2).max(1) as usize);
     let dim = Style::new().fg(Color::DarkGray);
+    let mut mouse_layout = MouseLayout {
+        tree: tree_area,
+        ..Default::default()
+    };
 
-    // --- search line
-    let live = if app.live {
-        Span::styled("● live  ", Style::new().fg(Color::Green))
+    let machine_area = chunks[0];
+    let machine_labels: Vec<_> = app
+        .machines
+        .iter()
+        .enumerate()
+        .map(|(tab, machine)| {
+            let health = if matches!(machine.load, Load::Failed(_)) {
+                " !"
+            } else {
+                ""
+            };
+            if tab < 9 {
+                format!(" {} {}{health} ", tab + 1, machine.name)
+            } else {
+                format!(" {}{health} ", machine.name)
+            }
+        })
+        .collect();
+    let machine_width = |label: &String| Line::raw(label.as_str()).width().min(24) as u16;
+    let mut used = machine_width(&machine_labels[app.machine_tab]);
+    let mut first = app.machine_tab;
+    while let Some(previous) = first.checked_sub(1) {
+        let width = machine_width(&machine_labels[previous]);
+        if used.saturating_add(width) > machine_area.width {
+            break;
+        }
+        used += width;
+        first = previous;
+    }
+    let mut x = machine_area.x;
+    for (i, label) in machine_labels.iter().enumerate().skip(first) {
+        let width = machine_width(label).min(machine_area.right().saturating_sub(x));
+        if width == 0 || machine_area.height == 0 {
+            break;
+        }
+        let rect = Rect::new(x, machine_area.y, width, 1);
+        let style = if i == app.machine_tab {
+            Style::new().bold().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        f.render_widget(Paragraph::new(label.as_str()).style(style), rect);
+        mouse_layout.machines.push((i, rect));
+        x += width;
+    }
+
+    let machine = &app.machines[app.machine_tab];
+    let group_area = chunks[1];
+    let mut x = group_area.x;
+    let title_width: usize = Filter::ORDER
+        .iter()
+        .map(|filter| filter.title().len() + 2)
+        .sum();
+    let group_labels = if group_area.width as usize >= title_width {
+        Filter::ORDER.map(Filter::title)
     } else {
-        Span::styled("○ polling  ", dim)
+        ["A", "D", "W", "B", "Run"]
     };
-    let count = Span::styled(format!("{} terminals", app.total_panes()), dim);
-    let right = Line::from(vec![live, count]).alignment(Alignment::Right);
-    let right_w = right.width() as u16 + 1;
-    let filter_tag = if app.filter == Filter::All {
-        String::new()
-    } else {
-        format!("[{}] ", app.filter.label())
+    for (filter, label) in Filter::ORDER.into_iter().zip(group_labels) {
+        let width = (label.len() as u16 + 2).min(group_area.right().saturating_sub(x));
+        if width == 0 || group_area.height == 0 {
+            break;
+        }
+        let rect = Rect::new(x, group_area.y, width, 1);
+        let style = if filter == app.filter {
+            Style::new()
+                .fg(Color::Magenta)
+                .bold()
+                .add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        f.render_widget(Paragraph::new(format!(" {label} ")).style(style), rect);
+        mouse_layout.groups.push((filter, rect));
+        x += width;
+    }
+
+    let connection = match &machine.load {
+        Load::Loading => Span::styled("loading", dim),
+        Load::Failed(_) => Span::styled(
+            if machine.stale {
+                "offline · cached"
+            } else {
+                "offline"
+            },
+            Style::new().fg(Color::Red),
+        ),
+        Load::Ready if machine.stale => Span::styled("cached", dim),
+        Load::Ready if machine.remote || app.live => {
+            Span::styled("live", Style::new().fg(Color::Green))
+        }
+        Load::Ready => Span::styled("polling", dim),
     };
-    let search_spans = if app.searching || !app.query.is_empty() {
-        vec![
-            Span::styled("/ ", dim),
-            Span::styled(filter_tag, Style::new().fg(Color::Magenta)),
-            Span::raw(app.query.clone()),
-            Span::styled(
-                if app.searching { "▏" } else { "" },
-                Style::new().fg(Color::Gray),
-            ),
-        ]
-    } else {
-        vec![
-            Span::styled("/ ", dim),
-            Span::styled(filter_tag, Style::new().fg(Color::Magenta)),
-            Span::styled("search agents and terminals", dim),
-        ]
-    };
-    let srow =
-        Layout::horizontal([Constraint::Min(1), Constraint::Length(right_w)]).split(chunks[0]);
-    f.render_widget(Paragraph::new(Line::from(search_spans)), srow[0]);
-    f.render_widget(Paragraph::new(right), srow[1]);
+    let visible = app
+        .rows
+        .iter()
+        .filter(|row| matches!(row, Row::Pane { .. }))
+        .count();
+    let right = Line::from(vec![
+        connection,
+        Span::styled(
+            format!("  {visible}/{} terminals", machine.pane_count()),
+            dim,
+        ),
+    ])
+    .right_aligned();
+    let right_width = (right.width() as u16 + 1).min(chunks[2].width / 2);
+    let search =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(right_width)]).split(chunks[2]);
+    let mut search_spans = vec![
+        Span::styled("/ ", dim),
+        Span::raw(app.query.clone()),
+        Span::styled("▏", Style::new().fg(Color::Gray)),
+    ];
+    if app.query.is_empty() {
+        search_spans.push(Span::styled("Search agents and terminals", dim));
+    }
+    f.render_widget(Paragraph::new(Line::from(search_spans)), search[0]);
+    f.render_widget(Paragraph::new(right), search[1]);
 
     // --- tree / search list
     let searching_view = !app.query.is_empty();
@@ -1922,40 +1994,6 @@ fn draw(f: &mut Frame, app: &mut App) {
         .rows
         .iter()
         .map(|r| match r {
-            Row::Machine { m: mi, collapsed } => {
-                let m = &app.machines[*mi];
-                let right = match (&m.load, m.remote, m.stale) {
-                    (Load::Loading, _, _) => Span::styled("…", dim),
-                    (Load::Failed(e), _, true) => Span::styled(
-                        format!("offline · cached  ({e})"),
-                        Style::new().fg(Color::Red),
-                    ),
-                    (Load::Failed(e), _, false) => {
-                        Span::styled(format!("offline · {e}"), Style::new().fg(Color::Red))
-                    }
-                    (Load::Ready, true, true) => Span::styled("◌ cached", dim),
-                    (Load::Ready, true, false) => Span::styled("●", Style::new().fg(Color::Green)),
-                    (Load::Ready, false, _) => Span::raw(""),
-                };
-                let arrow = if *collapsed { "▸ " } else { "▾ " };
-                let name = Line::from(vec![
-                    Span::styled(arrow, dim),
-                    Span::styled(m.name.clone(), Style::new().bold()),
-                    Span::styled(
-                        if *collapsed {
-                            format!("  ({} ws)", m.workspaces.len())
-                        } else {
-                            String::new()
-                        },
-                        dim,
-                    ),
-                ]);
-                TRow::new(vec![
-                    Cell::from(name),
-                    Cell::from(""),
-                    Cell::from(Line::from(right).alignment(Alignment::Right)),
-                ])
-            }
             Row::Workspace {
                 m: mi,
                 w: wi,
@@ -1967,7 +2005,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 let is_alt = alt
                     .as_ref()
                     .is_some_and(|a| a.machine == m.name && a.ws == w.workspace_id);
-                let is_focused = !m.remote && m.focused_workspace == w.workspace_id;
+                let is_focused = m.focused_workspace == w.workspace_id;
                 let mut branch = app
                     .branches
                     .get(&w.cwd)
@@ -1996,7 +2034,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                     name.push(Span::styled(format!("  ({shown})"), dim));
                 }
                 let mid = if *collapsed {
-                    summary_status(&w.panes)
+                    summary_status(w.panes.iter().filter(|pane| app.filter.accepts(pane, m)))
                         .map(|s| Span::styled(s.to_string(), status_style(s)))
                         .unwrap_or_default()
                 } else {
@@ -2018,8 +2056,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 last,
                 hits,
             } => {
-                let machine = &app.machines[*m];
-                let ws = &machine.workspaces[*w];
+                let ws = &app.machines[*m].workspaces[*w];
                 let pane = &ws.panes[*p];
                 let (icon, icon_style) = if pane.agent.is_some() {
                     (
@@ -2040,7 +2077,7 @@ fn draw(f: &mut Frame, app: &mut App) {
                 };
                 let mut spans = vec![];
                 if searching_view {
-                    let prefix = pane_prefix(machine, ws);
+                    let prefix = pane_prefix(ws);
                     spans.push(Span::styled(icon, icon_style));
                     spans.push(Span::raw(" "));
                     let label = format!("{prefix}{}", pane.title);
@@ -2083,10 +2120,10 @@ fn draw(f: &mut Frame, app: &mut App) {
                 hits,
             } => {
                 let t = app.worktree(repo, *i);
-                let (machine, ws) = (&app.machines[*m], &app.machines[*m].workspaces[*w]);
+                let ws = &app.machines[*m].workspaces[*w];
                 let mut spans = vec![];
                 if searching_view {
-                    let prefix = pane_prefix(machine, ws);
+                    let prefix = pane_prefix(ws);
                     spans.push(Span::styled("▫ ", dim));
                     let label = format!("{prefix}⎇ {}", t.branch);
                     spans.extend(highlighted(&label, hits, prefix.chars().count(), dim, dim));
@@ -2111,10 +2148,17 @@ fn draw(f: &mut Frame, app: &mut App) {
         .collect();
 
     if rows.is_empty() {
-        f.render_widget(
-            Paragraph::new(" No matching agents or terminals").style(dim),
-            tree_area,
-        );
+        let empty = match &machine.load {
+            Load::Loading => " Loading machine…".into(),
+            Load::Failed(error) => format!(" Machine offline: {error}"),
+            Load::Ready if machine.stale && app.filter == Filter::Done => {
+                " Checking live completions…".into()
+            }
+            Load::Ready if !app.query.is_empty() => " No matches on this machine".into(),
+            Load::Ready if app.filter == Filter::All => " No terminals on this machine".into(),
+            Load::Ready => format!(" No terminals in {}", app.filter.title()),
+        };
+        f.render_widget(Paragraph::new(empty).style(dim), tree_area);
     } else {
         let table = Table::new(
             rows,
@@ -2204,16 +2248,12 @@ fn draw(f: &mut Frame, app: &mut App) {
                 t.path.clone(),
             )
         }
-        Some(Row::Machine { m, .. }) => (app.machines[*m].name.clone(), String::new()),
         None => (String::new(), String::new()),
     };
-    let help = app.message.clone().unwrap_or_else(|| match (app.searching, app.pending) {
-        (true, _) => "-- INSERT --  type to filter · C-j/C-k rows · enter open · esc normal".into(),
-        (_, Some('g')) => "g…  gg first".into(),
-        (_, Some('z')) => "z…  za toggle · zo open · zc close · zM fold all · zR unfold all".into(),
-        _ => "j/k · h/l fold · [ ] ws · ' last · p preview · / search · a/b/w/i/d filter · enter · q · ? keys".into(),
-    });
-    let footer = Layout::vertical([Constraint::Length(1); 3]).split(chunks[3]);
+    let help = app.message.as_deref().unwrap_or(
+        "1–9 machine · Tab/Shift+Tab group · ↑/↓ select · Enter open · Esc close · F1 help",
+    );
+    let footer = Layout::vertical([Constraint::Length(1); 3]).split(chunks[4]);
     f.render_widget(
         Paragraph::new(l1).style(Style::new().fg(Color::Gray)),
         footer[0],
@@ -2229,39 +2269,31 @@ fn draw(f: &mut Frame, app: &mut App) {
     if app.help {
         draw_help(f, f.area());
     }
+    mouse_layout
 }
 
 const KEY_HELP: &[(&str, &str)] = &[
-    ("Move", ""),
-    ("j / k  ↑ / ↓", "row down / up"),
-    ("C-d / C-u", "half page down / up"),
-    ("C-f / C-b", "page down / up"),
-    ("gg / G", "first / last row"),
-    ("H / M / L", "top / middle / bottom of view"),
-    ("[ / ]  ← / →", "previous / next workspace"),
-    ("' ` Tab", "last-used workspace ⇄ current pane"),
-    ("", ""),
-    ("Tree", ""),
-    ("h", "parent · fold open node"),
-    ("l", "unfold · first child"),
-    ("za / zo / zc", "toggle / open / close fold"),
-    ("zM / zR", "fold all / unfold all"),
-    ("", ""),
-    ("Search & filter", ""),
-    ("/", "fuzzy search (insert mode)"),
-    ("  Esc", "  back to normal, keep filter"),
-    ("  C-w / C-u", "  delete word / clear"),
-    ("a b w i d", "all · blocked · working · idle · done"),
-    ("x", "clear search and filter"),
-    ("", ""),
-    ("Actions", ""),
+    ("1 / 2–9", "Local / remote machine"),
+    ("Alt+← / Alt+→", "previous / next machine"),
+    ("Type / Alt+1–9", "search this machine / type a number"),
+    ("Backspace", "delete last character"),
+    ("Ctrl-W / Ctrl-U", "delete last word / clear search"),
+    ("Tab / Shift+Tab", "next / previous status group"),
+    ("↑ / ↓ or Ctrl-P / Ctrl-N", "previous / next result"),
+    ("← / →", "previous / next workspace"),
+    ("Ctrl-← / Ctrl-→", "fold / unfold tree"),
+    ("Page Up / Page Down", "scroll a page"),
+    ("Home / End", "first / last result"),
+    ("Ctrl-O", "select the last-used workspace"),
+    ("F2", "toggle pane preview"),
+    ("Enter", "open the selected item"),
     (
-        "Enter",
-        "focus pane / workspace · open worktree · fold machine",
+        "Click / double-click",
+        "select a machine, group or row / open row",
     ),
-    ("p", "toggle preview pane"),
-    ("?", "this help"),
-    ("q / Esc / C-c", "close"),
+    ("Click arrow / wheel", "fold or unfold / scroll"),
+    ("F1", "toggle this help"),
+    ("Esc / Ctrl-C", "close the picker"),
 ];
 
 fn draw_help(f: &mut Frame, area: Rect) {
@@ -2311,7 +2343,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         .borders(Borders::ALL)
         .border_style(dim)
         .title(" keys ")
-        .title_bottom(Line::from(Span::styled(" ? / esc close ", dim)).right_aligned());
+        .title_bottom(Line::from(Span::styled(" F1 close help ", dim)).right_aligned());
     f.render_widget(Paragraph::new(lines).block(block), popup);
 }
 
@@ -2323,150 +2355,228 @@ enum Action {
     Open,
 }
 
+#[derive(PartialEq, Eq)]
+enum MouseTarget {
+    Machine(usize),
+    Group(Filter),
+    Row(String),
+    Fold(String),
+}
+
+#[derive(Default)]
+struct MouseInput {
+    layout: MouseLayout,
+    pressed: Option<MouseTarget>,
+    last_row_click: Option<(String, Instant)>,
+}
+
+impl MouseInput {
+    fn target(&self, app: &App, position: Position) -> Option<MouseTarget> {
+        if let Some((tab, _)) = self
+            .layout
+            .machines
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+        {
+            return Some(MouseTarget::Machine(*tab));
+        }
+        if let Some((filter, _)) = self
+            .layout
+            .groups
+            .iter()
+            .find(|(_, rect)| rect.contains(position))
+        {
+            return Some(MouseTarget::Group(*filter));
+        }
+        if !self.layout.tree.contains(position) {
+            return None;
+        }
+        // The table has no header and each row occupies one cell vertically.
+        let index = app.table.offset() + usize::from(position.y - self.layout.tree.y);
+        let row = app.rows.get(index)?;
+        let column = position.x - self.layout.tree.x;
+        let key = app.row_key(row);
+        Some(match (row, column) {
+            (Row::Workspace { .. }, 2) => MouseTarget::Fold(key),
+            _ => MouseTarget::Row(key),
+        })
+    }
+
+    fn handle(&mut self, app: &mut App, mouse: MouseEvent) -> Action {
+        if app.help {
+            return Action::None;
+        }
+        let position = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.pressed = self.target(app, position);
+                Action::None
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.reset_clicks();
+                Action::None
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let target = self.target(app, position);
+                if self.pressed.take() != target {
+                    self.last_row_click = None;
+                    return Action::None;
+                }
+                self.click(app, target)
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.layout.tree.contains(position) =>
+            {
+                self.reset_clicks();
+                self.scroll(app, mouse.kind == MouseEventKind::ScrollDown);
+                Action::None
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn reset_clicks(&mut self) {
+        self.pressed = None;
+        self.last_row_click = None;
+    }
+
+    fn click(&mut self, app: &mut App, target: Option<MouseTarget>) -> Action {
+        let previous = self.last_row_click.take();
+        let Some(target) = target else {
+            return Action::None;
+        };
+        app.message = None;
+        app.user_moved = true;
+        app.preview.changed_at = Instant::now();
+        match target {
+            MouseTarget::Machine(tab) => app.set_machine(tab),
+            MouseTarget::Group(filter) => app.set_filter(filter),
+            MouseTarget::Fold(key) => {
+                app.select(app.position_of_key(&key));
+                app.toggle_fold(key);
+            }
+            MouseTarget::Row(key) => {
+                app.select(app.position_of_key(&key));
+                if previous.is_some_and(|(last, time)| {
+                    last == key && time.elapsed() <= Duration::from_millis(400)
+                }) {
+                    return Action::Open;
+                }
+                self.last_row_click = Some((key, Instant::now()));
+            }
+        }
+        Action::None
+    }
+
+    fn scroll(&self, app: &mut App, down: bool) {
+        if app.rows.is_empty() {
+            return;
+        }
+        let page = usize::from(self.layout.tree.height);
+        let offset = app.table.offset();
+        let offset = if down {
+            offset.saturating_add(3)
+        } else {
+            offset.saturating_sub(3)
+        };
+        let offset = offset.min(app.rows.len().saturating_sub(page));
+        let last_visible = (offset + page).min(app.rows.len()) - 1;
+        let selected = app.selected.unwrap_or(offset).clamp(offset, last_visible);
+        *app.table.offset_mut() = offset;
+        if app.selected != Some(selected) {
+            app.select(Some(selected));
+            app.preview.changed_at = Instant::now();
+        }
+        app.user_moved = true;
+    }
+}
+
+struct MouseCapture;
+
+impl Drop for MouseCapture {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), event::DisableMouseCapture);
+    }
+}
+
 fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if key.kind != KeyEventKind::Press {
         return Action::None;
     }
-    app.message = None;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let half = (app.page_rows / 2).max(1) as i32;
-    let full = app.page_rows.max(1) as i32;
+    match (key.code, ctrl) {
+        (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => return Action::Quit,
+        (KeyCode::F(1), _) => {
+            app.help = !app.help;
+            return Action::None;
+        }
+        _ if app.help => return Action::None,
+        _ => {}
+    }
+
+    app.message = None;
     let before = app.selected;
-
-    if app.help {
-        match key.code {
-            KeyCode::Char('?') | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
-                app.help = false
-            }
-            KeyCode::Char('c') if ctrl => return Action::Quit,
-            _ => {}
+    let full = app.page_rows.max(1) as i32;
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match (key.code, ctrl) {
+        (KeyCode::Char(digit @ '1'..='9'), false) if key.modifiers.is_empty() => {
+            app.set_machine(usize::from(digit as u8 - b'1'));
         }
-        return Action::None;
-    }
-
-    // keys shared by both modes (arrows + emacs/vim ctrl movement)
-    let shared = match (key.code, ctrl) {
-        (KeyCode::Up, _) | (KeyCode::Char('p'), true) | (KeyCode::Char('k'), true) => {
-            app.move_sel(-1);
-            true
+        (KeyCode::Left, false) if alt => {
+            let previous = app
+                .machine_tab
+                .checked_sub(1)
+                .unwrap_or(app.machines.len() - 1);
+            app.set_machine(previous);
         }
-        (KeyCode::Down, _) | (KeyCode::Char('n'), true) | (KeyCode::Char('j'), true) => {
-            app.move_sel(1);
-            true
+        (KeyCode::Right, false) if alt => {
+            app.set_machine((app.machine_tab + 1) % app.machines.len())
         }
-        (KeyCode::Left, _) => {
-            app.move_workspace(-1);
-            true
+        (KeyCode::Tab | KeyCode::BackTab, false) => {
+            let backwards =
+                key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+            app.set_filter(app.filter.cycle(backwards));
         }
-        (KeyCode::Right, _) => {
-            app.move_workspace(1);
-            true
-        }
-        (KeyCode::Char('d'), true) => {
-            app.page(half);
-            true
-        }
-        (KeyCode::Char('u'), true) if !app.searching => {
-            app.page(-half);
-            true
-        }
-        (KeyCode::Char('f'), true) => {
-            app.page(full);
-            true
-        }
-        (KeyCode::Char('b'), true) => {
-            app.page(-full);
-            true
-        }
-        (KeyCode::Enter, _) => return Action::Open,
-        (KeyCode::Char('c'), true) => return Action::Quit,
-        _ => false,
-    };
-    if shared {
-        if app.selected != before {
-            app.preview.changed_at = Instant::now();
-            app.user_moved = true;
-        }
-        return Action::None;
-    }
-
-    // ---- insert (search) mode: like vim's `/` prompt
-    if app.searching {
-        match key.code {
-            KeyCode::Esc => app.searching = false, // back to normal, filter stays
-            KeyCode::Backspace => {
-                app.query.pop();
-                app.rebuild();
-            }
-            KeyCode::Char('u') if ctrl => {
-                app.query.clear();
-                app.rebuild();
-            }
-            KeyCode::Char('w') if ctrl => {
-                let trimmed = app.query.trim_end().to_string();
-                let cut = trimmed.rfind(' ').map(|i| i + 1).unwrap_or(0);
-                app.query.truncate(cut);
-                app.rebuild();
-            }
-            KeyCode::Char(c) => {
-                app.query.push(c);
-                app.rebuild();
-            }
-            _ => {}
-        }
-        if app.selected != before {
-            app.preview.changed_at = Instant::now();
-            app.user_moved = true;
-        }
-        return Action::None;
-    }
-
-    // ---- normal mode
-    let pending = app.pending.take();
-    match (pending, key.code) {
-        (Some('g'), KeyCode::Char('g')) => app.select_edge(true),
-        (Some('z'), KeyCode::Char(c)) => app.z_command(c),
-        (Some(_), _) => {} // unknown second key: cancel the prefix
-        (None, KeyCode::Char('g')) => app.pending = Some('g'),
-        (None, KeyCode::Char('z')) => app.pending = Some('z'),
-        (None, KeyCode::Char('G')) => app.select_edge(false),
-        (None, KeyCode::Char('j')) => app.move_sel(1),
-        (None, KeyCode::Char('k')) => app.move_sel(-1),
-        (None, KeyCode::Char('h')) => app.tree_left(),
-        (None, KeyCode::Char('l')) => app.tree_right(),
-        (None, KeyCode::Char('[') | KeyCode::Char('{')) => app.move_workspace(-1),
-        (None, KeyCode::Char(']') | KeyCode::Char('}')) => app.move_workspace(1),
-        (None, KeyCode::Char(c @ ('H' | 'M' | 'L'))) => app.select_viewport(c),
-        (None, KeyCode::Char('\'') | KeyCode::Char('`') | KeyCode::Tab) => app.jump_alternate(),
-        (None, KeyCode::Char('p')) => {
+        (KeyCode::Up, _) | (KeyCode::Char('p' | 'k'), true) => app.move_sel(-1),
+        (KeyCode::Down, _) | (KeyCode::Char('n' | 'j'), true) => app.move_sel(1),
+        (KeyCode::Left, true) if app.query.is_empty() => app.tree_left(),
+        (KeyCode::Right, true) if app.query.is_empty() => app.tree_right(),
+        (KeyCode::Left, false) => app.move_workspace(-1),
+        (KeyCode::Right, false) => app.move_workspace(1),
+        (KeyCode::Home, _) => app.select_edge(true),
+        (KeyCode::End, _) => app.select_edge(false),
+        (KeyCode::PageUp, _) | (KeyCode::Char('b'), true) => app.page(-full),
+        (KeyCode::PageDown, _) | (KeyCode::Char('f'), true) => app.page(full),
+        (KeyCode::Char('d'), true) => app.page((full / 2).max(1)),
+        (KeyCode::Char('o'), true) => app.jump_alternate(),
+        (KeyCode::F(2), _) => {
             app.preview.on = !app.preview.on;
             save_preview_pref(app.preview.on);
         }
-        (None, KeyCode::Char('?')) => app.help = true,
-        (None, KeyCode::Char('/')) => {
-            app.query.clear();
-            app.searching = true;
+        (KeyCode::Enter, _) => return Action::Open,
+        (KeyCode::Backspace, _) => {
+            app.query.pop();
             app.rebuild();
         }
-        (None, KeyCode::Char('x')) => {
+        (KeyCode::Char('u'), true) => {
             app.query.clear();
-            app.set_filter(Filter::All);
+            app.rebuild();
         }
-        (None, KeyCode::Esc) => {
-            // Esc: drop the active search first, quit when nothing is active
-            if !app.query.is_empty() {
-                app.query.clear();
-                app.rebuild();
-            } else {
-                return Action::Quit;
-            }
+        (KeyCode::Char('w'), true) => {
+            let cut = app
+                .query
+                .trim_end()
+                .trim_end_matches(|c: char| !c.is_whitespace())
+                .len();
+            app.query.truncate(cut);
+            app.rebuild();
         }
-        (None, KeyCode::Char('q')) => return Action::Quit,
-        (None, KeyCode::Char('a')) => app.set_filter(Filter::All),
-        (None, KeyCode::Char('b')) => app.set_filter(Filter::Blocked),
-        (None, KeyCode::Char('w')) => app.set_filter(Filter::Working),
-        (None, KeyCode::Char('i')) => app.set_filter(Filter::Idle),
-        (None, KeyCode::Char('d')) => app.set_filter(Filter::Done),
+        (KeyCode::Char(c), false)
+            if !c.is_control() && !key.modifiers.contains(KeyModifiers::SUPER) =>
+        {
+            app.query.push(c);
+            app.rebuild();
+        }
         _ => {}
     }
     if app.selected != before {
@@ -2516,9 +2626,18 @@ fn main() -> io::Result<()> {
         let tx = tx.clone();
         thread::spawn(move || worktree_worker(wrx, tx));
     }
-    for name in remote_names.clone() {
+    let machine_tab = machines
+        .iter()
+        .position(|machine| machine.name == here_machine)
+        .unwrap_or(0);
+    let filter = load_filter_pref();
+    let mut remote_done = Vec::new();
+    for (index, name) in remote_names.iter().cloned().enumerate() {
         let tx = tx.clone();
-        thread::spawn(move || remote_watcher(name, tx));
+        let (done_tx, done_rx) = mpsc::channel();
+        remote_done.push(done_tx);
+        let showing_done = filter == Filter::Done && index + 1 == machine_tab;
+        thread::spawn(move || remote_watcher(name, tx, done_rx, showing_done));
     }
 
     // MRU: stamp where we are now; the entry below it is the "last" workspace
@@ -2543,16 +2662,16 @@ fn main() -> io::Result<()> {
 
     let mut app = App {
         machines,
+        machine_tab,
         branches: HashMap::new(),
         branches_pending: HashSet::new(),
         matcher: SkimMatcherV2::default().ignore_case(),
         live: false,
         query: String::new(),
-        searching: true, // start in insert mode: type to filter right away
         help: false,
-        pending: None,
         page_rows: 20,
-        filter: load_filter_pref(),
+        filter,
+        remote_done,
         collapsed: HashSet::new(),
         rows: vec![],
         selected: None,
@@ -2585,7 +2704,11 @@ fn main() -> io::Result<()> {
     if quick {
         let _ = crossterm::execute!(io::stdout(), crossterm::event::EnableFocusChange);
     }
-    let result = run(&mut terminal, &mut app, &tx, rx, &ptx, quick);
+    let result = {
+        let _mouse_capture = MouseCapture;
+        crossterm::execute!(io::stdout(), event::EnableMouseCapture)
+            .and_then(|()| run(&mut terminal, &mut app, &tx, rx, &ptx, quick))
+    };
     if quick {
         let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableFocusChange);
     }
@@ -2605,19 +2728,24 @@ fn run(
     // enabled; a window that is still appearing may say "lost" first. Only a
     // loss after a gain means the quick terminal was really hidden.
     let mut focused = false;
+    let mut mouse = MouseInput::default();
     loop {
         while let Ok(msg) = rx.try_recv() {
             app.apply(msg, tx);
         }
         app.pump_preview(ptx);
 
-        terminal.draw(|f| draw(f, app))?;
+        terminal.draw(|f| mouse.layout = draw(f, app))?;
 
         if !event::poll(Duration::from_millis(100))? {
             continue;
         }
-        let key = match event::read()? {
-            Event::Key(key) => key,
+        let action = match event::read()? {
+            Event::Key(key) => {
+                mouse.reset_clicks();
+                handle_key(app, key)
+            }
+            Event::Mouse(input) => mouse.handle(app, input),
             // --quick (Ghostty quick terminal): hidden == done, so a stale
             // navigator never lingers behind the next toggle
             Event::FocusGained => {
@@ -2629,9 +2757,13 @@ fn run(
                 qlog("focus lost -> exit");
                 return Ok(false);
             }
+            Event::FocusLost | Event::Resize(_, _) => {
+                mouse.reset_clicks();
+                continue;
+            }
             _ => continue,
         };
-        match handle_key(app, key) {
+        match action {
             Action::None => {}
             Action::Quit => {
                 qlog("quit");
@@ -2672,11 +2804,6 @@ fn run(
                                 JumpTarget::Workspace(w.workspace_id.clone()),
                             ))
                         })
-                    }
-                    Row::Machine { m, .. } => {
-                        let k = app.machine_key(*m);
-                        app.toggle_fold(k);
-                        Ok(None)
                     }
                     Row::Worktree { m, repo, i, .. } => {
                         let path = app.worktree(repo, *i).path.clone();
@@ -2755,6 +2882,52 @@ mod tests {
     }
 
     #[test]
+    fn done_filter_follows_live_pane_status_without_reusing_cached_done() {
+        let mut snapshot = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [{"pane_id": "p1", "workspace_id": "w1", "agent": "codex", "agent_status": "done"}]
+        });
+        let mut remote = parse_snapshot(&snapshot, "remote", true, false);
+        assert!(Filter::Done.accepts(&remote.workspaces[0].panes[0], &remote));
+
+        remote.stale = true;
+        assert!(!Filter::Done.accepts(&remote.workspaces[0].panes[0], &remote));
+        assert!(Filter::All.accepts(&remote.workspaces[0].panes[0], &remote));
+
+        snapshot["panes"][0]["agent_status"] = json!("idle");
+        let refreshed = parse_snapshot(&snapshot, "remote", true, false);
+        assert!(!Filter::Done.accepts(&refreshed.workspaces[0].panes[0], &refreshed));
+    }
+
+    #[test]
+    fn native_done_excludes_baseline_and_pinned_agents() {
+        let panes = ["baseline", "fresh", "pinned", "legacy"].map(|id| {
+            json!({"pane_id": id, "workspace_id": "w1", "agent": "codex", "agent_status": "done"})
+        });
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": panes,
+            "agents": [
+                {"pane_id": "baseline", "state_change_seq": 0, "completion_seq": 0},
+                {"pane_id": "fresh", "state_change_seq": 8, "completion_seq": 8},
+                {"pane_id": "pinned", "state_change_seq": 4, "completion_seq": 4, "tokens": {"herdr-pin": "1"}},
+                {"pane_id": "legacy"}
+            ]
+        });
+        let done_ids = |native| {
+            let machine = parse_snapshot(&snap, "remote", true, native);
+            machine.workspaces[0]
+                .panes
+                .iter()
+                .filter(|pane| Filter::Done.accepts(pane, &machine))
+                .map(|pane| pane.pane_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(done_ids(true), ["fresh", "legacy"]);
+        assert_eq!(done_ids(false), ["baseline", "fresh", "pinned", "legacy"]);
+    }
+
+    #[test]
     fn sidebar_panes_are_ignored() {
         let sidebar = json!({"pane_id": "w3:p9", "workspace_id": "w3", "tab_id": "w3:t1", "label": "Sidebar",
             "cwd": "/u/.config/herdr/plugins/local/herdr-sidebar",
@@ -2765,7 +2938,7 @@ mod tests {
         let snap = json!({"workspaces": [{"workspace_id": "w3", "number": 1}],
             "tabs": [{"tab_id": "w3:t1", "number": 1}],
             "panes": [sidebar.clone(), shell.clone()]});
-        let m = parse_snapshot(&snap, "Local", false);
+        let m = parse_snapshot(&snap, "Local", false, false);
         let ids: Vec<&str> = m
             .workspaces
             .iter()

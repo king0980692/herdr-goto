@@ -1,38 +1,36 @@
 # herdr-goto
 
 A tree navigator popup for [herdr](https://herdr.dev): machine › workspace › pane,
-with live agent status, fuzzy search, vim-style keys, a "last workspace" jump,
+with live agent status, fuzzy search, keyboard and mouse navigation, a "last workspace" jump,
 pane preview and git worktrees. A Rust/ratatui re-implementation of herdr's
 built-in `goto` widget, extended with the things I kept wishing it had.
 
 ```
- / search agents and terminals                              ● live  80 terminals
+ 1 Local   2 gx10   3 leon
+ All   Done   Wait   Block   Working
+ / Search agents and terminals                               live  3/3 terminals
 
- ▾ Local
    ▾ dotfiles ●                                                            main
      ├─ ○ fix ls on macOS · 1                                   claude   working
-     ├─ · Sidebar · 1                                           terminal shell
-     └─ ▫ ⎇ feature/x  ~/dotfiles-wt/feature-x                  worktree closed
- ▾ gx10                                                                       ●
-   ▸ leon_bot  (6)                                              idle
+     └─ · shell · 1                                           terminal     shell
+     ▫ ⎇ feature/x                                           worktree    closed
 ```
 
 ## Features
 
 - **Live**: subscribes to herdr's event stream; statuses, titles, panes and
   workspaces update while the popup is open.
-- **Saved SSH machines**: every `herdr machine` shows up under its own node.
-  The last snapshot is cached, so remote trees appear instantly (`◌ cached`)
-  and refresh in the background.
-- **Fuzzy search** (`/`) over `workspace › title`, ranked, with highlighted
-  matches; agent kind and status match too.
-- **Status filters** `a` `b` `w` `i` `d` (all / blocked / working / idle / done),
-  remembered across launches.
-- **Vim keys**: `j`/`k`, `gg`/`G`, `C-d`/`C-u`, `H`/`M`/`L`, `h`/`l` + `za`/`zM`/`zR`
-  for folding, `?` for the full list.
-- **Last workspace** (`'` / `Tab`): bounce between the most recently used
-  workspace and the current pane, like vim's `Ctrl-^`.
-- **Preview** (`p`): the selected pane's recent output beside the tree.
+- **Machine tabs**: `1` opens Local, and `2`–`9` select remote machines in the
+  order shown. The picker opens on the machine currently viewed in Herdr.
+  Remote trees can appear from cache while live data loads.
+- **Fuzzy search** ranks `workspace › title` within the selected machine and
+  status group. The query and group stay selected when switching machines.
+- **Status groups** cycle All → Done → Wait → Block → Working with `Tab`, or
+  backwards with `Shift+Tab`. Wait uses Herdr's idle status. Done uses live
+  results and refreshes the selected remote machine every second.
+- **Last workspace** (`Ctrl-O`): bounce between the most recently used workspace
+  and the current pane.
+- **Preview** (`F2`): the selected pane's recent output beside the tree.
 - **Worktrees**: workspaces that are linked worktrees show `⎇ branch`; worktrees
   herdr has not opened yet are listed under their repo and `Enter` opens them.
 
@@ -74,19 +72,23 @@ height = "80%"
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, `↑` / `↓` | move |
-| `C-d` / `C-u`, `C-f` / `C-b` | half / full page |
-| `gg` / `G`, `H` / `M` / `L` | first / last, top / middle / bottom of view |
-| `[` / `]` | previous / next workspace |
-| `'` `` ` `` `Tab` | last-used workspace ⇄ current pane |
-| `h` / `l` | parent · fold / unfold · first child |
-| `za` `zo` `zc` `zM` `zR` | fold toggle / open / close / all / none |
-| `/` | search (insert mode, the default on start); `Esc` back to normal keeping the filter |
-| `a` `b` `w` `i` `d`, `x` | status filter, clear |
-| `p` | toggle preview |
-| `Enter` | focus pane / workspace, open worktree, fold machine |
-| `?` | key help |
-| `q` / `Esc` | close |
+| `1` / `2`–`9`, `Alt+←` / `Alt+→` | Local / numbered remote machine, previous / next machine |
+| Type to search, `Alt+1`–`Alt+9` | filter agents and terminals, enter a reserved digit in the query |
+| `Backspace`, `Ctrl-W`, `Ctrl-U` | delete a character, delete a word, clear search |
+| `↑` / `↓` or `Ctrl-P` / `Ctrl-N` | move through results |
+| `←` / `→` | previous / next workspace |
+| `Ctrl-←` / `Ctrl-→` | fold / unfold the tree |
+| `Page Up` / `Page Down`, `Home` / `End` | page through results, first / last result |
+| `Ctrl-O` | last-used workspace ⇄ current pane |
+| `Tab` / `Shift+Tab` | cycle status groups forward / backward |
+| `F2` | toggle preview |
+| `Enter` | focus pane / workspace, open worktree |
+| `F1` | toggle key help |
+| `Esc` / `Ctrl-C` | close the picker |
+
+Click a machine or group tab to change the scope. Click a row to select it, double-click
+to open it, or click a tree arrow to fold or unfold. Scroll with the mouse wheel
+or trackpad.
 
 ## How it talks to herdr
 
