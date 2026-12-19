@@ -6,8 +6,8 @@ pane preview and git worktrees. A Rust/ratatui re-implementation of herdr's
 built-in `goto` widget, extended with the things I kept wishing it had.
 
 ```
- 1 Local   2 gx10   3 leon
- All   Done   Wait   Block   Working
+ 0 All   1 Local   2 gx10   3 leon
+ All   Pinned   Done   Wait   Block   Working
  / Search agents and terminals                               live  3/3 terminals
 
    ▾ dotfiles ●                                                            main
@@ -20,14 +20,16 @@ built-in `goto` widget, extended with the things I kept wishing it had.
 
 - **Live**: subscribes to herdr's event stream; statuses, titles, panes and
   workspaces update while the popup is open.
-- **Machine tabs**: `1` opens Local, and `2`–`9` select remote machines in the
-  order shown. The picker opens on the machine currently viewed in Herdr.
+- **Machine tabs**: `0` opens all machines, `1` opens Local, and `2`–`9` select
+  remote machines in the order shown. The picker always opens on `0` (all machines);
+  the cursor still starts at the workspace viewed in Herdr.
   Remote trees can appear from cache while live data loads.
-- **Fuzzy search** ranks `workspace › title` within the selected machine and
+- **Fuzzy search** ranks `workspace › title` within the selected machine scope and
   status group. The query and group stay selected when switching machines.
-- **Status groups** cycle All → Done → Wait → Block → Working with `Tab`, or
-  backwards with `Shift+Tab`. Wait uses Herdr's idle status. Done uses live
-  results and refreshes the selected remote machine every second.
+- **Status groups** cycle All → Pinned → Done → Wait → Block → Working with
+  `Tab`, or backwards with `Shift+Tab`. Wait uses Herdr's idle status. Pinned
+  follows herdr-native's pinned agents in pin order. Pinned and Done use live
+  results and refresh visible remote machines every second.
 - **Last workspace** (`Ctrl-O`): bounce between the most recently used workspace
   and the current pane.
 - **Preview** (`F2`): the selected pane's recent output beside the tree.
@@ -72,8 +74,8 @@ height = "80%"
 
 | Key | Action |
 | --- | --- |
-| `1` / `2`–`9`, `Alt+←` / `Alt+→` | Local / numbered remote machine, previous / next machine |
-| Type to search, `Alt+1`–`Alt+9` | filter agents and terminals, enter a reserved digit in the query |
+| `0` / `1` / `2`–`9`, `Alt+←` / `Alt+→` | all machines / Local / numbered remote machine, previous / next machine |
+| Type to search, `Alt+0`–`Alt+9` | filter agents and terminals, enter a reserved digit in the query |
 | `Backspace`, `Ctrl-W`, `Ctrl-U` | delete a character, delete a word, clear search |
 | `↑` / `↓` or `Ctrl-P` / `Ctrl-N` | move through results |
 | `←` / `→` | previous / next workspace |

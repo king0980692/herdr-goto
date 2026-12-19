@@ -49,7 +49,7 @@ use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row as TRow, Tabl
 use serde_json::{json, Value};
 
 const REMOTE_POLL: Duration = Duration::from_secs(10);
-const REMOTE_DONE_POLL: Duration = Duration::from_secs(1);
+const REMOTE_LIVE_POLL: Duration = Duration::from_secs(1);
 const LOCAL_FALLBACK_POLL: Duration = Duration::from_secs(3);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const PREVIEW_REFRESH: Duration = Duration::from_secs(2);
@@ -65,7 +65,7 @@ struct Pane {
     title: String,
     agent: Option<String>,
     status: String,
-    pinned: bool,
+    pinned_at: Option<u64>,
     cwd: String,
     focused: bool,
 }
@@ -186,9 +186,19 @@ fn parse_snapshot(snap: &Value, name: &str, remote: bool, native: bool) -> Machi
             (true, Some("done")) if baseline_done => "idle",
             (true, Some(status)) => status,
         };
-        let pinned = native
-            && (p.pointer("/tokens/herdr-pin").is_some()
-                || native_agent.is_some_and(|a| a.pointer("/tokens/herdr-pin").is_some()));
+        let pinned_at = if native {
+            native_agent
+                .and_then(|a| a.pointer("/tokens/herdr-pin"))
+                .or_else(|| agent.as_ref().and_then(|_| p.pointer("/tokens/herdr-pin")))
+                .map(|token| {
+                    token
+                        .as_str()
+                        .and_then(|value| value.parse().ok())
+                        .unwrap_or(u64::MAX)
+                })
+        } else {
+            None
+        };
         let title = ["terminal_title_stripped", "label", "terminal_title"]
             .iter()
             .map(|k| s(p, k))
@@ -202,7 +212,7 @@ fn parse_snapshot(snap: &Value, name: &str, remote: bool, native: bool) -> Machi
             title,
             agent,
             status: status.into(),
-            pinned,
+            pinned_at,
             cwd: s(p, "cwd"),
             focused: p.get("focused").and_then(Value::as_bool).unwrap_or(false),
         };
@@ -916,13 +926,13 @@ fn local_watcher(tx: mpsc::Sender<Msg>) {
     }
 }
 
-/// Publish the cached tree, then poll for live updates. Entering Done wakes
-/// the watcher immediately because viewing a pane can clear its completion.
+/// Publish the cached tree, then poll. Live groups wake the watcher immediately
+/// so changes to completions or pins are reflected when entering the group.
 fn remote_watcher(
     name: String,
     tx: mpsc::Sender<Msg>,
-    done_rx: mpsc::Receiver<bool>,
-    mut showing_done: bool,
+    poll_rx: mpsc::Receiver<bool>,
+    mut poll_live: bool,
 ) {
     let cache = remote_cache_path(&name);
     if let Some(machine) = read_cached_remote(&name) {
@@ -957,14 +967,14 @@ fn remote_watcher(
         {
             return;
         }
-        let interval = if showing_done {
-            REMOTE_DONE_POLL
+        let interval = if poll_live {
+            REMOTE_LIVE_POLL
         } else {
             REMOTE_POLL
         };
-        match done_rx.recv_timeout(interval) {
+        match poll_rx.recv_timeout(interval) {
             Ok(enabled) => {
-                showing_done = done_rx.try_iter().last().unwrap_or(enabled);
+                poll_live = poll_rx.try_iter().last().unwrap_or(enabled);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -1033,6 +1043,7 @@ fn preview_worker(rx: mpsc::Receiver<PreviewReq>, tx: mpsc::Sender<Msg>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Filter {
     All,
+    Pinned,
     Blocked,
     Working,
     Idle,
@@ -1040,8 +1051,9 @@ enum Filter {
 }
 
 impl Filter {
-    const ORDER: [Self; 5] = [
+    const ORDER: [Self; 6] = [
         Self::All,
+        Self::Pinned,
         Self::Done,
         Self::Idle,
         Self::Blocked,
@@ -1051,6 +1063,7 @@ impl Filter {
     fn label(self) -> &'static str {
         match self {
             Filter::All => "all",
+            Filter::Pinned => "pinned",
             Filter::Blocked => "blocked",
             Filter::Working => "working",
             Filter::Idle => "idle",
@@ -1060,6 +1073,7 @@ impl Filter {
     fn title(self) -> &'static str {
         match self {
             Self::All => "All",
+            Self::Pinned => "Pinned",
             Self::Done => "Done",
             Self::Idle => "Wait",
             Self::Blocked => "Block",
@@ -1078,13 +1092,19 @@ impl Filter {
         let step = if backwards { count - 1 } else { 1 };
         Self::ORDER[(index + step) % count]
     }
-    fn accepts(self, p: &Pane, machine: &Machine) -> bool {
+    fn needs_live_snapshot(self) -> bool {
+        matches!(self, Self::Pinned | Self::Done)
+    }
+    fn accepts(self, pane: &Pane, machine: &Machine) -> bool {
+        let pinned = pane.pinned_at.is_some();
         match self {
-            Filter::All => true,
-            Filter::Blocked => p.status == "blocked",
-            Filter::Working => p.status == "working",
-            Filter::Idle => p.status == "idle",
-            Filter::Done => !machine.stale && !p.pinned && p.status == "done",
+            Self::All => true,
+            Self::Pinned => pinned && !machine.stale,
+            _ if pinned => false,
+            Self::Blocked => pane.status == "blocked",
+            Self::Working => pane.status == "working",
+            Self::Idle => pane.status == "idle",
+            Self::Done => !machine.stale && pane.status == "done",
         }
     }
 }
@@ -1118,8 +1138,17 @@ enum Row {
 }
 
 /// Use the same searchable prefix for matching and drawing.
-fn pane_prefix(w: &Workspace) -> String {
-    format!("{} › ", w.label)
+fn workspace_label(machine: &Machine, workspace: &Workspace, all_machines: bool) -> String {
+    if all_machines {
+        format!("{} · {}", machine.name, workspace.label)
+    } else {
+        workspace.label.clone()
+    }
+}
+
+/// Tab zero is the aggregate; the remaining tabs are one-based machine indices.
+fn machine_in_tab(tab: usize, machine: usize) -> bool {
+    tab == 0 || tab == machine + 1
 }
 
 struct Preview {
@@ -1141,7 +1170,7 @@ struct App {
     help: bool,       // `?` overlay
     page_rows: usize, // visible rows in the tree, set by draw()
     filter: Filter,
-    remote_done: Vec<mpsc::Sender<bool>>,
+    remote_polling: Vec<mpsc::Sender<bool>>,
     collapsed: HashSet<String>, // row keys of folded machines / workspaces
     rows: Vec<Row>,
     selected: Option<usize>,
@@ -1204,40 +1233,70 @@ impl App {
     }
 
     fn set_machine(&mut self, tab: usize) {
-        if tab >= self.machines.len() || tab == self.machine_tab {
+        if tab > self.machines.len() || tab == self.machine_tab {
             return;
         }
-        if self.filter == Filter::Done {
-            self.set_done_polling(self.machine_tab, false);
-            self.set_done_polling(tab, true);
-        }
+        let previous_tab = self.machine_tab;
+        let previous_selection = self.selection_key();
         self.machine_tab = tab;
+        self.update_remote_polling(previous_tab, self.filter);
         self.table = TableState::default();
-        self.selected = None;
         self.initial_pending = false;
         self.user_moved = true;
         self.preview.changed_at = Instant::now();
-        self.rebuild();
-        if let Some(row) = self.focused_pane_row(tab) {
-            self.select(Some(row));
+        self.rebuild_with_selection(previous_selection.as_deref());
+        if previous_selection
+            .as_deref()
+            .and_then(|key| self.position_of_key(key))
+            .is_none()
+        {
+            let machine = tab.checked_sub(1).or_else(|| self.here_machine_index());
+            if let Some(row) = machine.and_then(|i| self.focused_pane_row(i)) {
+                self.select(Some(row));
+            }
         }
     }
 
-    fn set_done_polling(&self, tab: usize, enabled: bool) {
-        if let Some(watcher) = tab.checked_sub(1).and_then(|i| self.remote_done.get(i)) {
-            let _ = watcher.send(enabled);
+    fn update_remote_polling(&self, previous_tab: usize, previous_filter: Filter) {
+        for (remote, watcher) in self.remote_polling.iter().enumerate() {
+            let machine = remote + 1;
+            let was_polling =
+                previous_filter.needs_live_snapshot() && machine_in_tab(previous_tab, machine);
+            let poll =
+                self.filter.needs_live_snapshot() && machine_in_tab(self.machine_tab, machine);
+            if was_polling != poll {
+                let _ = watcher.send(poll);
+            }
         }
     }
 
     /// Status filter is remembered across launches (~/.cache/herdr/goto/filter).
     fn set_filter(&mut self, f: Filter) {
-        let showing_done = f == Filter::Done;
-        if showing_done != (self.filter == Filter::Done) {
-            self.set_done_polling(self.machine_tab, showing_done);
-        }
+        let previous = self.filter;
         self.filter = f;
+        self.update_remote_polling(self.machine_tab, previous);
         save_filter_pref(f);
         self.rebuild();
+    }
+
+    fn scoped_machines(&self) -> impl Iterator<Item = (usize, &Machine)> {
+        self.machines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| machine_in_tab(self.machine_tab, *i))
+    }
+
+    fn pane_prefix(&self, machine: &Machine, workspace: &Workspace) -> String {
+        format!(
+            "{} › ",
+            workspace_label(machine, workspace, self.machine_tab == 0)
+        )
+    }
+
+    fn here_machine_index(&self) -> Option<usize> {
+        self.machines
+            .iter()
+            .position(|machine| machine.name == self.here_machine)
     }
 
     fn request_worktrees(&self) {
@@ -1281,137 +1340,155 @@ impl App {
     }
 
     fn rebuild(&mut self) {
-        self.rebuild_with_selection(self.selection_key());
+        self.rebuild_with_selection(self.selection_key().as_deref());
     }
 
-    fn rebuild_with_selection(&mut self, previous: Option<String>) {
-        self.rows = if self.query.is_empty() {
-            self.tree_rows()
-        } else {
+    fn uses_flat_list(&self) -> bool {
+        self.filter == Filter::Pinned || !self.query.is_empty()
+    }
+
+    fn rebuild_with_selection(&mut self, previous: Option<&str>) {
+        self.rows = if self.uses_flat_list() {
             self.search_rows()
+        } else {
+            self.tree_rows()
         };
         self.select(
             previous
-                .and_then(|key| self.position_of_key(&key))
+                .and_then(|key| self.position_of_key(key))
                 .or_else(|| (!self.rows.is_empty()).then_some(0)),
         );
     }
 
-    /// Browsing shows the selected machine's workspaces and panes.
+    /// Browsing shows workspaces and panes for the current machine scope.
     fn tree_rows(&self) -> Vec<Row> {
         let mut rows = vec![];
-        let mi = self.machine_tab;
-        let machine = &self.machines[mi];
-        for (wi, workspace) in machine.workspaces.iter().enumerate() {
-            let visible: Vec<usize> = workspace
-                .panes
-                .iter()
-                .enumerate()
-                .filter(|(_, pane)| self.filter.accepts(pane, machine))
-                .map(|(i, _)| i)
-                .collect();
-            if visible.is_empty() && self.filter != Filter::All {
-                continue;
-            }
-            let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
-            rows.push(Row::Workspace {
-                m: mi,
-                w: wi,
-                collapsed,
-                shown: visible.len(),
-            });
-            if collapsed {
-                continue;
-            }
-            let closed = (self.filter == Filter::All)
-                .then(|| self.closed_worktrees_for(mi, wi))
-                .flatten();
-            let count = visible.len();
-            for (i, pi) in visible.into_iter().enumerate() {
-                rows.push(Row::Pane {
+        for (mi, machine) in self.scoped_machines() {
+            for (wi, workspace) in machine.workspaces.iter().enumerate() {
+                let visible: Vec<usize> = workspace
+                    .panes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pane)| self.filter.accepts(pane, machine))
+                    .map(|(i, _)| i)
+                    .collect();
+                if visible.is_empty() && self.filter != Filter::All {
+                    continue;
+                }
+                let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
+                rows.push(Row::Workspace {
                     m: mi,
                     w: wi,
-                    p: pi,
-                    last: i + 1 == count && closed.is_none(),
-                    hits: vec![],
+                    collapsed,
+                    shown: visible.len(),
                 });
-            }
-            if let Some((repo, idx)) = closed {
-                let count = idx.len();
-                for (i, worktree) in idx.into_iter().enumerate() {
-                    rows.push(Row::Worktree {
+                if collapsed {
+                    continue;
+                }
+                let closed = (self.filter == Filter::All)
+                    .then(|| self.closed_worktrees_for(mi, wi))
+                    .flatten();
+                let count = visible.len();
+                for (i, pi) in visible.into_iter().enumerate() {
+                    rows.push(Row::Pane {
                         m: mi,
                         w: wi,
-                        repo: repo.clone(),
-                        i: worktree,
-                        last: i + 1 == count,
+                        p: pi,
+                        last: i + 1 == count && closed.is_none(),
                         hits: vec![],
                     });
+                }
+                if let Some((repo, idx)) = closed {
+                    let count = idx.len();
+                    for (i, worktree) in idx.into_iter().enumerate() {
+                        rows.push(Row::Worktree {
+                            m: mi,
+                            w: wi,
+                            repo: repo.clone(),
+                            i: worktree,
+                            last: i + 1 == count,
+                            hits: vec![],
+                        });
+                    }
                 }
             }
         }
         rows
     }
 
-    /// Search view: a flat list of panes ranked by fuzzy score. The label the
-    /// user sees (workspace › title) is what gets matched, so highlights line
-    /// up; agent kind / status are a secondary, unhighlighted match.
+    /// Search results are ranked by fuzzy score. The Pinned group uses the same
+    /// layout, ordered by pin time to match the native sidebar.
     fn search_rows(&self) -> Vec<Row> {
         let q = self.query.as_str();
         let mut hits: Vec<(i64, usize, Row)> = vec![];
-        let mi = self.machine_tab;
-        let m = &self.machines[mi];
-        for (wi, w) in m.workspaces.iter().enumerate() {
-            for (pi, p) in w.panes.iter().enumerate() {
-                if !self.filter.accepts(p, m) {
-                    continue;
-                }
-                let label = format!("{}{}", pane_prefix(w), p.title);
-                let scored = self.matcher.fuzzy_indices(&label, q).or_else(|| {
-                    let meta = format!("{} {}", p.agent.as_deref().unwrap_or("terminal"), p.status);
-                    self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
-                });
-                if let Some((score, idx)) = scored {
-                    let order = hits.len();
-                    hits.push((
-                        score,
-                        order,
-                        Row::Pane {
-                            m: mi,
-                            w: wi,
-                            p: pi,
-                            last: true,
-                            hits: idx,
-                        },
-                    ));
-                }
-            }
-            if let Some((repo, idx)) = (self.filter == Filter::All)
-                .then(|| self.closed_worktrees_for(mi, wi))
-                .flatten()
-            {
-                for i in idx {
-                    let t = self.worktree(&repo, i);
-                    let label = format!("{}⎇ {}", pane_prefix(w), t.branch);
-                    if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
+        for (mi, m) in self.scoped_machines() {
+            for (wi, w) in m.workspaces.iter().enumerate() {
+                for (pi, p) in w.panes.iter().enumerate() {
+                    if !self.filter.accepts(p, m) {
+                        continue;
+                    }
+                    let label = format!("{}{}", self.pane_prefix(m, w), p.title);
+                    let scored = if q.is_empty() {
+                        Some((0, vec![]))
+                    } else {
+                        self.matcher.fuzzy_indices(&label, q).or_else(|| {
+                            let meta = format!(
+                                "{} {}",
+                                p.agent.as_deref().unwrap_or("terminal"),
+                                p.status
+                            );
+                            self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
+                        })
+                    };
+                    if let Some((score, idx)) = scored {
                         let order = hits.len();
                         hits.push((
                             score,
                             order,
-                            Row::Worktree {
+                            Row::Pane {
                                 m: mi,
                                 w: wi,
-                                repo: repo.clone(),
-                                i,
+                                p: pi,
                                 last: true,
-                                hits: h,
+                                hits: idx,
                             },
                         ));
                     }
                 }
+                if let Some((repo, idx)) = (self.filter == Filter::All)
+                    .then(|| self.closed_worktrees_for(mi, wi))
+                    .flatten()
+                {
+                    for i in idx {
+                        let t = self.worktree(&repo, i);
+                        let label = format!("{}⎇ {}", self.pane_prefix(m, w), t.branch);
+                        if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
+                            let order = hits.len();
+                            hits.push((
+                                score,
+                                order,
+                                Row::Worktree {
+                                    m: mi,
+                                    w: wi,
+                                    repo: repo.clone(),
+                                    i,
+                                    last: true,
+                                    hits: h,
+                                },
+                            ));
+                        }
+                    }
+                }
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        if self.filter == Filter::Pinned {
+            hits.sort_by_key(|(_, _, row)| match row {
+                Row::Pane { m, w, p, .. } => self.machines[*m].workspaces[*w].panes[*p].pinned_at,
+                _ => None,
+            });
+        } else {
+            hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        }
         hits.into_iter().map(|(_, _, r)| r).collect()
     }
 
@@ -1431,8 +1508,7 @@ impl App {
         self.position_of_key(&format!("p:{}/{}", machine.name, machine.focused_pane))
     }
 
-    /// First row belonging to workspace `r`: its first pane, or the header if
-    /// folded / empty.
+    /// First visible pane in a workspace, or its header in a folded or empty tree.
     fn workspace_entry_row(&self, r: &WsRef) -> Option<usize> {
         let (mi, m) = self
             .machines
@@ -1440,6 +1516,12 @@ impl App {
             .enumerate()
             .find(|(_, m)| m.name == r.machine)?;
         let wi = m.workspaces.iter().position(|w| w.workspace_id == r.ws)?;
+        if self.uses_flat_list() {
+            return self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Pane { m, w, .. } if *m == mi && *w == wi));
+        }
         let header = self.position_of_key(&self.ws_key(mi, wi))?;
         match self.rows.get(header + 1) {
             Some(Row::Pane { m: pm, w: pw, .. }) if *pm == mi && *pw == wi => Some(header + 1),
@@ -1453,13 +1535,19 @@ impl App {
             self.initial_pending = false;
             return;
         }
-        let machine = &self.machines[self.machine_tab];
-        self.initial_pending = machine.stale || matches!(machine.load, Load::Loading);
+        let current = self
+            .machine_tab
+            .checked_sub(1)
+            .or_else(|| self.here_machine_index());
+        self.initial_pending = current.is_some_and(|i| {
+            let machine = &self.machines[i];
+            machine.stale || matches!(machine.load, Load::Loading)
+        });
         if let Some(row) = self
             .alternate
             .as_ref()
             .and_then(|alt| self.workspace_entry_row(alt))
-            .or_else(|| self.focused_pane_row(self.machine_tab))
+            .or_else(|| current.and_then(|i| self.focused_pane_row(i)))
         {
             self.select(Some(row));
         }
@@ -1507,7 +1595,9 @@ impl App {
             self.message = Some("previous machine is unavailable".into());
             return;
         };
-        self.set_machine(tab);
+        if !machine_in_tab(self.machine_tab, tab) {
+            self.set_machine(tab + 1);
+        }
         let target = if in_alt {
             self.focused_pane_row(tab)
         } else {
@@ -1721,8 +1811,8 @@ impl App {
                 self.machines[0] = m;
                 self.request_branches(tx);
                 self.request_worktrees();
-                if self.machine_tab == 0 {
-                    self.rebuild_with_selection(previous);
+                if machine_in_tab(self.machine_tab, 0) {
+                    self.rebuild_with_selection(previous.as_deref());
                 }
             }
             Msg::Remote {
@@ -1733,7 +1823,7 @@ impl App {
                 let Some(tab) = self.machines.iter().position(|m| m.name == name) else {
                     return;
                 };
-                let current = tab == self.machine_tab;
+                let current = machine_in_tab(self.machine_tab, tab);
                 let previous = current.then(|| self.selection_key()).flatten();
                 let slot = &mut self.machines[tab];
                 match result {
@@ -1746,7 +1836,7 @@ impl App {
                     }
                 }
                 if current {
-                    self.rebuild_with_selection(previous);
+                    self.rebuild_with_selection(previous.as_deref());
                 }
                 if name == self.here_machine && !stale {
                     self.refresh_here();
@@ -1769,8 +1859,8 @@ impl App {
                 let previous = self.selection_key();
                 self.repos = repos;
                 self.ws_repo = ws_repo;
-                if self.machine_tab == 0 {
-                    self.rebuild_with_selection(previous);
+                if machine_in_tab(self.machine_tab, 0) {
+                    self.rebuild_with_selection(previous.as_deref());
                 }
             }
         }
@@ -1868,11 +1958,8 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
     };
 
     let machine_area = chunks[0];
-    let machine_labels: Vec<_> = app
-        .machines
-        .iter()
-        .enumerate()
-        .map(|(tab, machine)| {
+    let machine_labels: Vec<_> = std::iter::once(" 0 All ".to_owned())
+        .chain(app.machines.iter().enumerate().map(|(tab, machine)| {
             let health = if matches!(machine.load, Load::Failed(_)) {
                 " !"
             } else {
@@ -1883,7 +1970,7 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
             } else {
                 format!(" {}{health} ", machine.name)
             }
-        })
+        }))
         .collect();
     let machine_width = |label: &String| Line::raw(label.as_str()).width().min(24) as u16;
     let mut used = machine_width(&machine_labels[app.machine_tab]);
@@ -1896,7 +1983,12 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
         used += width;
         first = previous;
     }
-    let mut x = machine_area.x;
+    let visible_width = machine_labels[first..]
+        .iter()
+        .map(machine_width)
+        .fold(0_u16, u16::saturating_add)
+        .min(machine_area.width);
+    let mut x = machine_area.right() - visible_width;
     for (i, label) in machine_labels.iter().enumerate().skip(first) {
         let width = machine_width(label).min(machine_area.right().saturating_sub(x));
         if width == 0 || machine_area.height == 0 {
@@ -1913,9 +2005,8 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
         x += width;
     }
 
-    let machine = &app.machines[app.machine_tab];
+    let machine = app.machine_tab.checked_sub(1).map(|i| &app.machines[i]);
     let group_area = chunks[1];
-    let mut x = group_area.x;
     let title_width: usize = Filter::ORDER
         .iter()
         .map(|filter| filter.title().len() + 2)
@@ -1923,8 +2014,14 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
     let group_labels = if group_area.width as usize >= title_width {
         Filter::ORDER.map(Filter::title)
     } else {
-        ["A", "D", "W", "B", "Run"]
+        ["A", "P", "D", "W", "B", "Run"]
     };
+    let visible_width = group_labels
+        .iter()
+        .map(|label| label.len() as u16 + 2)
+        .sum::<u16>()
+        .min(group_area.width);
+    let mut x = group_area.right() - visible_width;
     for (filter, label) in Filter::ORDER.into_iter().zip(group_labels) {
         let width = (label.len() as u16 + 2).min(group_area.right().saturating_sub(x));
         if width == 0 || group_area.height == 0 {
@@ -1944,33 +2041,32 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
         x += width;
     }
 
-    let connection = match &machine.load {
-        Load::Loading => Span::styled("loading", dim),
-        Load::Failed(_) => Span::styled(
-            if machine.stale {
+    let connection = match machine.map(|m| (&m.load, m.stale, m.remote)) {
+        None => Span::styled(format!("{} machines", app.machines.len()), dim),
+        Some((Load::Loading, ..)) => Span::styled("loading", dim),
+        Some((Load::Failed(_), stale, _)) => Span::styled(
+            if stale {
                 "offline · cached"
             } else {
                 "offline"
             },
             Style::new().fg(Color::Red),
         ),
-        Load::Ready if machine.stale => Span::styled("cached", dim),
-        Load::Ready if machine.remote || app.live => {
+        Some((Load::Ready, true, _)) => Span::styled("cached", dim),
+        Some((Load::Ready, false, remote)) if remote || app.live => {
             Span::styled("live", Style::new().fg(Color::Green))
         }
-        Load::Ready => Span::styled("polling", dim),
+        Some((Load::Ready, ..)) => Span::styled("polling", dim),
     };
     let visible = app
         .rows
         .iter()
         .filter(|row| matches!(row, Row::Pane { .. }))
         .count();
+    let total: usize = app.scoped_machines().map(|(_, m)| m.pane_count()).sum();
     let right = Line::from(vec![
         connection,
-        Span::styled(
-            format!("  {visible}/{} terminals", machine.pane_count()),
-            dim,
-        ),
+        Span::styled(format!("  {visible}/{total} terminals"), dim),
     ])
     .right_aligned();
     let right_width = (right.width() as u16 + 1).min(chunks[2].width / 2);
@@ -1988,7 +2084,7 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
     f.render_widget(Paragraph::new(right), search[1]);
 
     // --- tree / search list
-    let searching_view = !app.query.is_empty();
+    let flat_list = app.uses_flat_list();
     let alt = app.alternate.clone();
     let rows: Vec<TRow> = app
         .rows
@@ -2022,7 +2118,10 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
                 let arrow = if *collapsed { "▸ " } else { "▾ " };
                 let mut name = vec![
                     Span::styled(format!("  {arrow}"), dim),
-                    Span::styled(w.label.clone(), Style::new().bold()),
+                    Span::styled(
+                        workspace_label(m, w, app.machine_tab == 0),
+                        Style::new().bold(),
+                    ),
                 ];
                 if is_focused {
                     name.push(Span::styled(" ●", Style::new().fg(Color::Green)));
@@ -2058,7 +2157,9 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
             } => {
                 let ws = &app.machines[*m].workspaces[*w];
                 let pane = &ws.panes[*p];
-                let (icon, icon_style) = if pane.agent.is_some() {
+                let (icon, icon_style) = if pane.pinned_at.is_some() {
+                    ("📌", Style::new())
+                } else if pane.agent.is_some() {
                     (
                         "○",
                         Style::new().fg(if pane.status == "working" {
@@ -2076,8 +2177,8 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
                     Style::new()
                 };
                 let mut spans = vec![];
-                if searching_view {
-                    let prefix = pane_prefix(ws);
+                if flat_list {
+                    let prefix = app.pane_prefix(&app.machines[*m], ws);
                     spans.push(Span::styled(icon, icon_style));
                     spans.push(Span::raw(" "));
                     let label = format!("{prefix}{}", pane.title);
@@ -2122,8 +2223,8 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
                 let t = app.worktree(repo, *i);
                 let ws = &app.machines[*m].workspaces[*w];
                 let mut spans = vec![];
-                if searching_view {
-                    let prefix = pane_prefix(ws);
+                if flat_list {
+                    let prefix = app.pane_prefix(&app.machines[*m], ws);
                     spans.push(Span::styled("▫ ", dim));
                     let label = format!("{prefix}⎇ {}", t.branch);
                     spans.extend(highlighted(&label, hits, prefix.chars().count(), dim, dim));
@@ -2148,15 +2249,16 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
         .collect();
 
     if rows.is_empty() {
-        let empty = match &machine.load {
-            Load::Loading => " Loading machine…".into(),
-            Load::Failed(error) => format!(" Machine offline: {error}"),
-            Load::Ready if machine.stale && app.filter == Filter::Done => {
-                " Checking live completions…".into()
-            }
-            Load::Ready if !app.query.is_empty() => " No matches on this machine".into(),
-            Load::Ready if app.filter == Filter::All => " No terminals on this machine".into(),
-            Load::Ready => format!(" No terminals in {}", app.filter.title()),
+        let loading = app.scoped_machines().any(|(_, m)| {
+            matches!(m.load, Load::Loading)
+                || (app.filter.needs_live_snapshot() && m.stale && matches!(m.load, Load::Ready))
+        });
+        let empty = match machine.map(|m| &m.load) {
+            Some(Load::Failed(error)) => format!(" Machine offline: {error}"),
+            _ if loading => " Loading live results…".into(),
+            _ if !app.query.is_empty() => " No matches in this view".into(),
+            _ if app.filter == Filter::All => " No terminals in this view".into(),
+            _ => format!(" No terminals in {}", app.filter.title()),
         };
         f.render_widget(Paragraph::new(empty).style(dim), tree_area);
     } else {
@@ -2251,7 +2353,7 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
         None => (String::new(), String::new()),
     };
     let help = app.message.as_deref().unwrap_or(
-        "1–9 machine · Tab/Shift+Tab group · ↑/↓ select · Enter open · Esc close · F1 help",
+        "0–9 machine · Tab/Shift+Tab group · ↑/↓ select · Enter open · Esc close · F1 help",
     );
     let footer = Layout::vertical([Constraint::Length(1); 3]).split(chunks[4]);
     f.render_widget(
@@ -2273,9 +2375,9 @@ fn draw(f: &mut Frame, app: &mut App) -> MouseLayout {
 }
 
 const KEY_HELP: &[(&str, &str)] = &[
-    ("1 / 2–9", "Local / remote machine"),
+    ("0 / 1 / 2–9", "all machines / Local / remote machine"),
     ("Alt+← / Alt+→", "previous / next machine"),
-    ("Type / Alt+1–9", "search this machine / type a number"),
+    ("Type / Alt+0–9", "search this machine / type a number"),
     ("Backspace", "delete last character"),
     ("Ctrl-W / Ctrl-U", "delete last word / clear search"),
     ("Tab / Shift+Tab", "next / previous status group"),
@@ -2519,18 +2621,15 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     let full = app.page_rows.max(1) as i32;
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     match (key.code, ctrl) {
-        (KeyCode::Char(digit @ '1'..='9'), false) if key.modifiers.is_empty() => {
-            app.set_machine(usize::from(digit as u8 - b'1'));
+        (KeyCode::Char(digit @ '0'..='9'), false) if key.modifiers.is_empty() => {
+            app.set_machine(usize::from(digit as u8 - b'0'));
         }
         (KeyCode::Left, false) if alt => {
-            let previous = app
-                .machine_tab
-                .checked_sub(1)
-                .unwrap_or(app.machines.len() - 1);
+            let previous = app.machine_tab.checked_sub(1).unwrap_or(app.machines.len());
             app.set_machine(previous);
         }
         (KeyCode::Right, false) if alt => {
-            app.set_machine((app.machine_tab + 1) % app.machines.len())
+            app.set_machine((app.machine_tab + 1) % (app.machines.len() + 1))
         }
         (KeyCode::Tab | KeyCode::BackTab, false) => {
             let backwards =
@@ -2626,18 +2725,16 @@ fn main() -> io::Result<()> {
         let tx = tx.clone();
         thread::spawn(move || worktree_worker(wrx, tx));
     }
-    let machine_tab = machines
-        .iter()
-        .position(|machine| machine.name == here_machine)
-        .unwrap_or(0);
+    // Always open on tab 0 (All machines), whichever machine Herdr is showing.
+    let machine_tab = 0;
     let filter = load_filter_pref();
-    let mut remote_done = Vec::new();
+    let mut remote_polling = Vec::new();
     for (index, name) in remote_names.iter().cloned().enumerate() {
         let tx = tx.clone();
-        let (done_tx, done_rx) = mpsc::channel();
-        remote_done.push(done_tx);
-        let showing_done = filter == Filter::Done && index + 1 == machine_tab;
-        thread::spawn(move || remote_watcher(name, tx, done_rx, showing_done));
+        let (poll_tx, poll_rx) = mpsc::channel();
+        remote_polling.push(poll_tx);
+        let poll_live = filter.needs_live_snapshot() && machine_in_tab(machine_tab, index + 1);
+        thread::spawn(move || remote_watcher(name, tx, poll_rx, poll_live));
     }
 
     // MRU: stamp where we are now; the entry below it is the "last" workspace
@@ -2671,7 +2768,7 @@ fn main() -> io::Result<()> {
         help: false,
         page_rows: 20,
         filter,
-        remote_done,
+        remote_polling,
         collapsed: HashSet::new(),
         rows: vec![],
         selected: None,
@@ -2925,6 +3022,31 @@ mod tests {
         };
         assert_eq!(done_ids(true), ["fresh", "legacy"]);
         assert_eq!(done_ids(false), ["baseline", "fresh", "pinned", "legacy"]);
+    }
+
+    #[test]
+    fn pinned_group_matches_native_agent_tokens_and_hides_stale_pins() {
+        let snap = json!({
+            "workspaces": [{"workspace_id": "w1"}],
+            "panes": [
+                {"pane_id": "p1", "workspace_id": "w1", "agent": "codex", "agent_status": "working"},
+                {"pane_id": "p2", "workspace_id": "w1", "agent": "pi", "agent_status": "idle", "tokens": {"herdr-pin": ""}},
+                {"pane_id": "p3", "workspace_id": "w1", "tokens": {"herdr-pin": "1"}}
+            ],
+            "agents": [{"pane_id": "p1", "tokens": {"herdr-pin": "42"}}]
+        });
+        let mut machine = parse_snapshot(&snap, "remote", true, true);
+        let panes = &machine.workspaces[0].panes;
+        assert_eq!(panes[0].pinned_at, Some(42));
+        assert_eq!(panes[1].pinned_at, Some(u64::MAX));
+        assert!(Filter::Pinned.accepts(&panes[0], &machine));
+        assert!(Filter::Pinned.accepts(&panes[1], &machine));
+        assert!(!Filter::Pinned.accepts(&panes[2], &machine));
+        assert!(!Filter::Working.accepts(&panes[0], &machine));
+        assert!(!Filter::Idle.accepts(&panes[1], &machine));
+        assert!(Filter::All.accepts(&panes[0], &machine));
+        machine.stale = true;
+        assert!(!Filter::Pinned.accepts(&machine.workspaces[0].panes[0], &machine));
     }
 
     #[test]
