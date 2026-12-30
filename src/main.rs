@@ -54,6 +54,7 @@ const LOCAL_FALLBACK_POLL: Duration = Duration::from_secs(3);
 const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 const PREVIEW_REFRESH: Duration = Duration::from_secs(2);
 const RECENCY_MAX: usize = 200;
+const RELEASE_SETTLE: Duration = Duration::from_millis(40);
 
 // ---------------------------------------------------------------- model
 
@@ -1225,6 +1226,8 @@ struct App {
     message: Option<String>,
     recency: Vec<WsRef>,
     alternate: Option<WsRef>,             // the "last" workspace for Ctrl-O
+    viewed: String,                       // machine the TUI shows now (moves when cycling peeks)
+    peeked: bool,                         // cycling already switched the TUI
     hold: bool,                           // Alt+S cycling with the modifier down; release opens
     initial_pending: bool,                // alternate not visible yet (machine still loading)
     user_moved: bool,                     // cursor touched by the user; stop auto-placement
@@ -1629,7 +1632,8 @@ impl App {
         else {
             return;
         };
-        if ws.is_empty() || ws == self.here_ws {
+        // while cycling, focus changes are our own; the origin stays put
+        if self.peeked || ws.is_empty() || ws == self.here_ws {
             return;
         }
         self.here_ws = ws.clone();
@@ -2541,6 +2545,8 @@ enum Action {
     None,
     Quit,
     Open,
+    Peek,
+    Commit,
 }
 
 #[derive(PartialEq, Eq)]
@@ -2713,9 +2719,17 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         (KeyCode::Char(c @ ('s' | 'S')), false) if alt => {
             let backwards = c == 'S' || key.modifiers.contains(KeyModifiers::SHIFT);
             app.cycle_workspace(if backwards { -1 } else { 1 });
-            app.hold = was_holding || modifier_held() == Some(true);
+            let held = modifier_held();
+            app.hold = was_holding || held == Some(true);
+            qlog(&format!(
+                "cycle back={backwards} held={held:?} hold={} sel={:?}",
+                app.hold, app.selected
+            ));
             if app.hold {
-                app.message = Some("release to switch".into());
+                app.message = Some("release to stay, Esc to go back".into());
+                app.preview.changed_at = Instant::now();
+                app.user_moved = true;
+                return Action::Peek;
             }
         }
         (KeyCode::Char(digit @ '0'..='9'), false) if key.modifiers.is_empty() => {
@@ -2870,6 +2884,8 @@ fn main() -> io::Result<()> {
         message: None,
         recency,
         alternate: None,
+        viewed: here_machine.clone(),
+        peeked: false,
         hold: false,
         initial_pending: false,
         user_moved: false,
@@ -2921,6 +2937,7 @@ fn run(
     // loss after a gain means the quick terminal was really hidden.
     let mut focused = false;
     let mut mouse = MouseInput::default();
+    let mut up_since: Option<Instant> = None;
     loop {
         while let Ok(msg) = rx.try_recv() {
             app.apply(msg, tx);
@@ -2931,13 +2948,22 @@ fn run(
 
         // while cycling with the modifier down, watch closely for its release
         let wait = Duration::from_millis(if app.hold { 15 } else { 100 });
-        let released = app.hold && modifier_held() == Some(false);
+        // A remapped key can drop the modifier for an instant; only a release
+        // that lasts counts.
+        if app.hold && modifier_held() == Some(false) {
+            up_since.get_or_insert_with(Instant::now);
+        } else {
+            up_since = None;
+        }
+        let released = up_since.is_some_and(|t| t.elapsed() >= RELEASE_SETTLE);
         if !released && !event::poll(wait)? {
             continue;
         }
         let action = if released {
+            qlog("modifier released -> open");
             app.hold = false;
-            Action::Open
+            up_since = None;
+            Action::Commit
         } else {
             match event::read()? {
                 Event::Key(key) => {
@@ -2967,78 +2993,62 @@ fn run(
             Action::None => {}
             Action::Quit => {
                 qlog("quit");
+                // cancelled after cycling moved the TUI: put it back
+                if app.peeked {
+                    let origin = app.machines.iter().enumerate().find_map(|(m, machine)| {
+                        (machine.name == app.here_machine).then_some(())?;
+                        let w = machine
+                            .workspaces
+                            .iter()
+                            .position(|w| w.workspace_id == app.here_ws)?;
+                        Some(Row::Workspace {
+                            m,
+                            w,
+                            collapsed: false,
+                            shown: 0,
+                        })
+                    });
+                    if let Some(row) = origin {
+                        let _ = activate(app, &row);
+                    }
+                }
                 return Ok(false);
             }
             Action::Open => {
                 let Some(row) = app.selected.and_then(|i| app.rows.get(i)).cloned() else {
                     continue;
                 };
-                // (workspace reached, what the TUI should focus there). A
-                // selection on the machine the TUI shows is focused through
-                // that machine's API; one on another machine is left to the
-                // TUI, which switches machine and focuses in one step.
-                let result: Result<Option<(WsRef, JumpTarget)>, String> = match &row {
-                    Row::Pane { m, w, p, .. } => {
-                        let (m, w) = (&app.machines[*m], &app.machines[*m].workspaces[*w]);
-                        let pane = &w.panes[*p];
-                        let here = m.name == app.here_machine;
-                        (if here { focus_pane(m, w, pane) } else { Ok(()) }).map(|_| {
-                            Some((
-                                WsRef {
-                                    machine: m.name.clone(),
-                                    ws: w.workspace_id.clone(),
-                                },
-                                JumpTarget::Pane(pane.pane_id.clone()),
-                            ))
-                        })
+                match activate(app, &row) {
+                    Ok(Some(r)) => {
+                        stamp_recency(&mut app.recency, r);
+                        return Ok(true);
                     }
-                    Row::Workspace { m, w, .. } => {
-                        let (m, w) = (&app.machines[*m], &app.machines[*m].workspaces[*w]);
-                        let here = m.name == app.here_machine;
-                        (if here { focus_workspace(m, w) } else { Ok(()) }).map(|_| {
-                            Some((
-                                WsRef {
-                                    machine: m.name.clone(),
-                                    ws: w.workspace_id.clone(),
-                                },
-                                JumpTarget::Workspace(w.workspace_id.clone()),
-                            ))
-                        })
+                    Ok(None) => {}
+                    Err(e) => app.message = Some(format!("focus failed: {e}")),
+                }
+            }
+            // Cycling with the modifier down: show the workspace right away.
+            Action::Peek => {
+                let row = app.selected.and_then(|i| app.rows.get(i)).cloned();
+                if let Some(row) = row.filter(|r| !matches!(r, Row::Worktree { .. })) {
+                    match activate(app, &row) {
+                        Ok(Some(_)) => app.peeked = true,
+                        Ok(None) => {}
+                        Err(e) => app.message = Some(format!("focus failed: {e}")),
                     }
-                    Row::Worktree { m, repo, i, .. } => {
-                        let path = app.worktree(repo, *i).path.clone();
-                        let machine = app.machines[*m].name.clone();
-                        open_worktree(&path).map(|ws| {
-                            ws.map(|ws| {
-                                let target = JumpTarget::Workspace(ws.clone());
-                                (WsRef { machine, ws }, target)
-                            })
-                        })
-                    }
+                }
+            }
+            // The modifier came up: keep what is showing, or open the selection.
+            Action::Commit => {
+                if let Some(r) = app.current_ws().filter(|_| app.peeked) {
+                    qlog(&format!("commit {r:?}"));
+                    stamp_recency(&mut app.recency, r);
+                    return Ok(true);
+                }
+                let Some(row) = app.selected.and_then(|i| app.rows.get(i)).cloned() else {
+                    continue;
                 };
-                qlog(&format!("open {row:?} -> {result:?}"));
-                let result = result.and_then(|opened| {
-                    let Some((r, target)) = opened else {
-                        return Ok(None);
-                    };
-                    if r.machine != app.here_machine {
-                        let endpoint = if app
-                            .machines
-                            .iter()
-                            .any(|m| m.name == r.machine && !m.remote)
-                        {
-                            "local"
-                        } else {
-                            app.machine_ids
-                                .get(&r.machine)
-                                .map(String::as_str)
-                                .ok_or_else(|| format!("no saved machine named {}", r.machine))?
-                        };
-                        request_jump(endpoint, &target)?;
-                    }
-                    Ok(Some(r))
-                });
-                match result {
+                match activate(app, &row) {
                     Ok(Some(r)) => {
                         stamp_recency(&mut app.recency, r);
                         return Ok(true);
@@ -3049,6 +3059,80 @@ fn run(
             }
         }
     }
+}
+
+/// Focus `row` in the herdr TUI. Returns the workspace reached, or `None`
+/// when there was nothing to switch to.
+fn activate(app: &mut App, row: &Row) -> Result<Option<WsRef>, String> {
+    // (workspace reached, what the TUI should focus there). A
+    // selection on the machine the TUI shows is focused through
+    // that machine's API; one on another machine is left to the
+    // TUI, which switches machine and focuses in one step.
+    let result: Result<Option<(WsRef, JumpTarget)>, String> = match &row {
+        Row::Pane { m, w, p, .. } => {
+            let (m, w) = (&app.machines[*m], &app.machines[*m].workspaces[*w]);
+            let pane = &w.panes[*p];
+            let here = m.name == app.viewed;
+            (if here { focus_pane(m, w, pane) } else { Ok(()) }).map(|_| {
+                Some((
+                    WsRef {
+                        machine: m.name.clone(),
+                        ws: w.workspace_id.clone(),
+                    },
+                    JumpTarget::Pane(pane.pane_id.clone()),
+                ))
+            })
+        }
+        Row::Workspace { m, w, .. } => {
+            let (m, w) = (&app.machines[*m], &app.machines[*m].workspaces[*w]);
+            let here = m.name == app.viewed;
+            (if here { focus_workspace(m, w) } else { Ok(()) }).map(|_| {
+                Some((
+                    WsRef {
+                        machine: m.name.clone(),
+                        ws: w.workspace_id.clone(),
+                    },
+                    JumpTarget::Workspace(w.workspace_id.clone()),
+                ))
+            })
+        }
+        Row::Worktree { m, repo, i, .. } => {
+            let path = app.worktree(repo, *i).path.clone();
+            let machine = app.machines[*m].name.clone();
+            open_worktree(&path).map(|ws| {
+                ws.map(|ws| {
+                    let target = JumpTarget::Workspace(ws.clone());
+                    (WsRef { machine, ws }, target)
+                })
+            })
+        }
+    };
+    qlog(&format!("open {row:?} -> {result:?}"));
+    let reached = result.and_then(|opened| {
+        let Some((r, target)) = opened else {
+            return Ok(None);
+        };
+        if r.machine != app.viewed {
+            let endpoint = if app
+                .machines
+                .iter()
+                .any(|m| m.name == r.machine && !m.remote)
+            {
+                "local"
+            } else {
+                app.machine_ids
+                    .get(&r.machine)
+                    .map(String::as_str)
+                    .ok_or_else(|| format!("no saved machine named {}", r.machine))?
+            };
+            request_jump(endpoint, &target)?;
+        }
+        Ok(Some(r))
+    });
+    if let Ok(Some(r)) = &reached {
+        app.viewed = r.machine.clone();
+    }
+    reached
 }
 
 #[cfg(test)]
