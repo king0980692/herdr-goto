@@ -690,6 +690,31 @@ fn fetch_preview(
     }
 }
 
+// ---------------------------------------------------------------- held modifier
+
+/// Whether Option or Command is physically down right now. Herdr does not
+/// forward modifier-only key events to a popup, so the "release to switch"
+/// gesture asks the OS instead. `None` where that is not possible (not macOS):
+/// the gesture is then off and Enter confirms as usual.
+#[cfg(target_os = "macos")]
+fn modifier_held() -> Option<bool> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceFlagsState(state_id: i32) -> u64;
+    }
+    const HID_SYSTEM_STATE: i32 = 1;
+    const ALTERNATE: u64 = 0x0008_0000;
+    const COMMAND: u64 = 0x0010_0000;
+    // SAFETY: a plain query of the session's event state; no pointers involved.
+    let flags = unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) };
+    Some(flags & (ALTERNATE | COMMAND) != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn modifier_held() -> Option<bool> {
+    None
+}
+
 // ---------------------------------------------------------------- recency (MRU)
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -714,15 +739,6 @@ fn load_recency() -> Vec<WsRef> {
             })
         })
         .collect()
-}
-
-/// The "last" workspace: most recent one other than `here` on the SAME machine
-/// as the TUI is showing, so the default never switches machine by surprise.
-fn alternate_for(recency: &[WsRef], here: &WsRef) -> Option<WsRef> {
-    recency
-        .iter()
-        .find(|r| *r != here && r.machine == here.machine)
-        .cloned()
 }
 
 /// Move `r` to the top of the recency log (dedup, capped) and persist it.
@@ -1151,6 +1167,37 @@ fn machine_in_tab(tab: usize, machine: usize) -> bool {
     tab == 0 || tab == machine + 1
 }
 
+/// Workspaces on the machines in `tab`, most recently used first. Ones never
+/// visited keep their machine and number order at the end.
+fn mru_order(machines: &[Machine], tab: usize, recency: &[WsRef]) -> Vec<(usize, usize)> {
+    let rank: HashMap<(&str, &str), usize> = recency
+        .iter()
+        .enumerate()
+        .map(|(i, r)| ((r.machine.as_str(), r.ws.as_str()), i))
+        .collect();
+    let mut out: Vec<(usize, usize)> = machines
+        .iter()
+        .enumerate()
+        .filter(|(mi, _)| machine_in_tab(tab, *mi))
+        .flat_map(|(mi, m)| (0..m.workspaces.len()).map(move |wi| (mi, wi)))
+        .collect();
+    out.sort_by_key(|&(mi, wi)| {
+        let m = &machines[mi];
+        rank.get(&(m.name.as_str(), m.workspaces[wi].workspace_id.as_str()))
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+    out
+}
+
+/// Row to select when stepping `delta` workspaces from row `selected`, given
+/// the rows that are workspace headers. Wraps at both ends.
+fn cycle_target(headers: &[usize], selected: usize, delta: i32) -> Option<usize> {
+    let current = headers.iter().rposition(|&i| i <= selected).unwrap_or(0) as i32;
+    let len = i32::try_from(headers.len()).ok().filter(|&n| n > 0)?;
+    Some(headers[(current + delta).rem_euclid(len) as usize])
+}
+
 struct Preview {
     on: bool,
     cache: HashMap<String, (Instant, Result<String, String>)>,
@@ -1178,6 +1225,7 @@ struct App {
     message: Option<String>,
     recency: Vec<WsRef>,
     alternate: Option<WsRef>,             // the "last" workspace for Ctrl-O
+    hold: bool,                           // Alt+S cycling with the modifier down; release opens
     initial_pending: bool,                // alternate not visible yet (machine still loading)
     user_moved: bool,                     // cursor touched by the user; stop auto-placement
     here_machine: String,                 // machine the herdr TUI is showing (see viewed_machine)
@@ -1347,7 +1395,26 @@ impl App {
         self.filter == Filter::Pinned || !self.query.is_empty()
     }
 
+    fn ordered_workspaces(&self) -> Vec<(usize, usize)> {
+        mru_order(&self.machines, self.machine_tab, &self.recency)
+    }
+
+    /// The "last" workspace: the most recent one, on any machine, that still
+    /// exists and is not where the TUI is now.
+    fn find_alternate(&self) -> Option<WsRef> {
+        self.recency
+            .iter()
+            .find(|r| {
+                !(r.machine == self.here_machine && r.ws == self.here_ws)
+                    && self.machines.iter().any(|m| {
+                        m.name == r.machine && m.workspaces.iter().any(|w| w.workspace_id == r.ws)
+                    })
+            })
+            .cloned()
+    }
+
     fn rebuild_with_selection(&mut self, previous: Option<&str>) {
+        self.alternate = self.find_alternate();
         self.rows = if self.uses_flat_list() {
             self.search_rows()
         } else {
@@ -1360,56 +1427,57 @@ impl App {
         );
     }
 
-    /// Browsing shows workspaces and panes for the current machine scope.
+    /// Browsing shows workspaces and panes for the current machine scope,
+    /// most recently used workspace first.
     fn tree_rows(&self) -> Vec<Row> {
         let mut rows = vec![];
-        for (mi, machine) in self.scoped_machines() {
-            for (wi, workspace) in machine.workspaces.iter().enumerate() {
-                let visible: Vec<usize> = workspace
-                    .panes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, pane)| self.filter.accepts(pane, machine))
-                    .map(|(i, _)| i)
-                    .collect();
-                if visible.is_empty() && self.filter != Filter::All {
-                    continue;
-                }
-                let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
-                rows.push(Row::Workspace {
+        for (mi, wi) in self.ordered_workspaces() {
+            let machine = &self.machines[mi];
+            let workspace = &machine.workspaces[wi];
+            let visible: Vec<usize> = workspace
+                .panes
+                .iter()
+                .enumerate()
+                .filter(|(_, pane)| self.filter.accepts(pane, machine))
+                .map(|(i, _)| i)
+                .collect();
+            if visible.is_empty() && self.filter != Filter::All {
+                continue;
+            }
+            let collapsed = self.collapsed.contains(&self.ws_key(mi, wi));
+            rows.push(Row::Workspace {
+                m: mi,
+                w: wi,
+                collapsed,
+                shown: visible.len(),
+            });
+            if collapsed {
+                continue;
+            }
+            let closed = (self.filter == Filter::All)
+                .then(|| self.closed_worktrees_for(mi, wi))
+                .flatten();
+            let count = visible.len();
+            for (i, pi) in visible.into_iter().enumerate() {
+                rows.push(Row::Pane {
                     m: mi,
                     w: wi,
-                    collapsed,
-                    shown: visible.len(),
+                    p: pi,
+                    last: i + 1 == count && closed.is_none(),
+                    hits: vec![],
                 });
-                if collapsed {
-                    continue;
-                }
-                let closed = (self.filter == Filter::All)
-                    .then(|| self.closed_worktrees_for(mi, wi))
-                    .flatten();
-                let count = visible.len();
-                for (i, pi) in visible.into_iter().enumerate() {
-                    rows.push(Row::Pane {
+            }
+            if let Some((repo, idx)) = closed {
+                let count = idx.len();
+                for (i, worktree) in idx.into_iter().enumerate() {
+                    rows.push(Row::Worktree {
                         m: mi,
                         w: wi,
-                        p: pi,
-                        last: i + 1 == count && closed.is_none(),
+                        repo: repo.clone(),
+                        i: worktree,
+                        last: i + 1 == count,
                         hits: vec![],
                     });
-                }
-                if let Some((repo, idx)) = closed {
-                    let count = idx.len();
-                    for (i, worktree) in idx.into_iter().enumerate() {
-                        rows.push(Row::Worktree {
-                            m: mi,
-                            w: wi,
-                            repo: repo.clone(),
-                            i: worktree,
-                            last: i + 1 == count,
-                            hits: vec![],
-                        });
-                    }
                 }
             }
         }
@@ -1421,62 +1489,59 @@ impl App {
     fn search_rows(&self) -> Vec<Row> {
         let q = self.query.as_str();
         let mut hits: Vec<(i64, usize, Row)> = vec![];
-        for (mi, m) in self.scoped_machines() {
-            for (wi, w) in m.workspaces.iter().enumerate() {
-                for (pi, p) in w.panes.iter().enumerate() {
-                    if !self.filter.accepts(p, m) {
-                        continue;
-                    }
-                    let label = format!("{}{}", self.pane_prefix(m, w), p.title);
-                    let scored = if q.is_empty() {
-                        Some((0, vec![]))
-                    } else {
-                        self.matcher.fuzzy_indices(&label, q).or_else(|| {
-                            let meta = format!(
-                                "{} {}",
-                                p.agent.as_deref().unwrap_or("terminal"),
-                                p.status
-                            );
-                            self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
-                        })
-                    };
-                    if let Some((score, idx)) = scored {
+        for (mi, wi) in self.ordered_workspaces() {
+            let m = &self.machines[mi];
+            let w = &m.workspaces[wi];
+            for (pi, p) in w.panes.iter().enumerate() {
+                if !self.filter.accepts(p, m) {
+                    continue;
+                }
+                let label = format!("{}{}", self.pane_prefix(m, w), p.title);
+                let scored = if q.is_empty() {
+                    Some((0, vec![]))
+                } else {
+                    self.matcher.fuzzy_indices(&label, q).or_else(|| {
+                        let meta =
+                            format!("{} {}", p.agent.as_deref().unwrap_or("terminal"), p.status);
+                        self.matcher.fuzzy_match(&meta, q).map(|s| (s / 2, vec![]))
+                    })
+                };
+                if let Some((score, idx)) = scored {
+                    let order = hits.len();
+                    hits.push((
+                        score,
+                        order,
+                        Row::Pane {
+                            m: mi,
+                            w: wi,
+                            p: pi,
+                            last: true,
+                            hits: idx,
+                        },
+                    ));
+                }
+            }
+            if let Some((repo, idx)) = (self.filter == Filter::All)
+                .then(|| self.closed_worktrees_for(mi, wi))
+                .flatten()
+            {
+                for i in idx {
+                    let t = self.worktree(&repo, i);
+                    let label = format!("{}⎇ {}", self.pane_prefix(m, w), t.branch);
+                    if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
                         let order = hits.len();
                         hits.push((
                             score,
                             order,
-                            Row::Pane {
+                            Row::Worktree {
                                 m: mi,
                                 w: wi,
-                                p: pi,
+                                repo: repo.clone(),
+                                i,
                                 last: true,
-                                hits: idx,
+                                hits: h,
                             },
                         ));
-                    }
-                }
-                if let Some((repo, idx)) = (self.filter == Filter::All)
-                    .then(|| self.closed_worktrees_for(mi, wi))
-                    .flatten()
-                {
-                    for i in idx {
-                        let t = self.worktree(&repo, i);
-                        let label = format!("{}⎇ {}", self.pane_prefix(m, w), t.branch);
-                        if let Some((score, h)) = self.matcher.fuzzy_indices(&label, q) {
-                            let order = hits.len();
-                            hits.push((
-                                score,
-                                order,
-                                Row::Worktree {
-                                    m: mi,
-                                    w: wi,
-                                    repo: repo.clone(),
-                                    i,
-                                    last: true,
-                                    hits: h,
-                                },
-                            ));
-                        }
                     }
                 }
             }
@@ -1572,8 +1637,8 @@ impl App {
             machine: self.here_machine.clone(),
             ws,
         };
-        stamp_recency(&mut self.recency, here.clone());
-        self.alternate = alternate_for(&self.recency, &here);
+        stamp_recency(&mut self.recency, here);
+        self.rebuild();
         if !self.user_moved {
             self.select_initial();
         }
@@ -1634,6 +1699,23 @@ impl App {
             return;
         }
         self.select(Some(if first { 0 } else { self.rows.len() - 1 }));
+    }
+
+    /// Alt+S: step to the next (or previous) workspace in MRU order, wrapping.
+    /// Lands on the workspace itself so opening it restores its own focus.
+    fn cycle_workspace(&mut self, delta: i32) {
+        let headers: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, Row::Workspace { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        match cycle_target(&headers, self.selected.unwrap_or(0), delta) {
+            Some(row) => self.select(Some(row)),
+            // flat lists (search, Pinned) have no workspace rows
+            None => self.move_sel(delta),
+        }
     }
 
     /// Select the previous or next workspace header.
@@ -2387,6 +2469,10 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("Page Up / Page Down", "scroll a page"),
     ("Home / End", "first / last result"),
     ("Ctrl-O", "select the last-used workspace"),
+    (
+        "Alt+S / Alt+Shift+S",
+        "next / previous recent workspace; release to open",
+    ),
     ("F2", "toggle pane preview"),
     ("Enter", "open the selected item"),
     (
@@ -2620,7 +2706,18 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     let before = app.selected;
     let full = app.page_rows.max(1) as i32;
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let was_holding = std::mem::take(&mut app.hold);
     match (key.code, ctrl) {
+        // The popup's own binding pressed again: walk the MRU list. With the
+        // modifier still down this is alt-tab; run() opens on its release.
+        (KeyCode::Char(c @ ('s' | 'S')), false) if alt => {
+            let backwards = c == 'S' || key.modifiers.contains(KeyModifiers::SHIFT);
+            app.cycle_workspace(if backwards { -1 } else { 1 });
+            app.hold = was_holding || modifier_held() == Some(true);
+            if app.hold {
+                app.message = Some("release to switch".into());
+            }
+        }
         (KeyCode::Char(digit @ '0'..='9'), false) if key.modifiers.is_empty() => {
             app.set_machine(usize::from(digit as u8 - b'0'));
         }
@@ -2703,11 +2800,9 @@ fn main() -> io::Result<()> {
     let machine_ids: HashMap<String, String> = saved.into_iter().map(|(id, n)| (n, id)).collect();
     let mut machines = vec![local];
     machines.extend(remote_names.iter().map(|n| {
-        // the viewed remote's cache is read up front so the cursor can start there
-        (*n == here_machine)
-            .then(|| read_cached_remote(n))
-            .flatten()
-            .unwrap_or_else(|| Machine::placeholder(n))
+        // cached remotes are read up front so the MRU order and the cursor
+        // are right from the first frame
+        read_cached_remote(n).unwrap_or_else(|| Machine::placeholder(n))
     }));
 
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -2755,7 +2850,6 @@ fn main() -> io::Result<()> {
     if !here.ws.is_empty() {
         stamp_recency(&mut recency, here.clone());
     }
-    let alternate = alternate_for(&recency, &here);
 
     let mut app = App {
         machines,
@@ -2775,7 +2869,8 @@ fn main() -> io::Result<()> {
         table: TableState::default(),
         message: None,
         recency,
-        alternate,
+        alternate: None,
+        hold: false,
         initial_pending: false,
         user_moved: false,
         here_machine,
@@ -2834,31 +2929,39 @@ fn run(
 
         terminal.draw(|f| mouse.layout = draw(f, app))?;
 
-        if !event::poll(Duration::from_millis(100))? {
+        // while cycling with the modifier down, watch closely for its release
+        let wait = Duration::from_millis(if app.hold { 15 } else { 100 });
+        let released = app.hold && modifier_held() == Some(false);
+        if !released && !event::poll(wait)? {
             continue;
         }
-        let action = match event::read()? {
-            Event::Key(key) => {
-                mouse.reset_clicks();
-                handle_key(app, key)
+        let action = if released {
+            app.hold = false;
+            Action::Open
+        } else {
+            match event::read()? {
+                Event::Key(key) => {
+                    mouse.reset_clicks();
+                    handle_key(app, key)
+                }
+                Event::Mouse(input) => mouse.handle(app, input),
+                // --quick (Ghostty quick terminal): hidden == done, so a stale
+                // navigator never lingers behind the next toggle
+                Event::FocusGained => {
+                    qlog("focus gained");
+                    focused = true;
+                    continue;
+                }
+                Event::FocusLost if quick && focused => {
+                    qlog("focus lost -> exit");
+                    return Ok(false);
+                }
+                Event::FocusLost | Event::Resize(_, _) => {
+                    mouse.reset_clicks();
+                    continue;
+                }
+                _ => continue,
             }
-            Event::Mouse(input) => mouse.handle(app, input),
-            // --quick (Ghostty quick terminal): hidden == done, so a stale
-            // navigator never lingers behind the next toggle
-            Event::FocusGained => {
-                qlog("focus gained");
-                focused = true;
-                continue;
-            }
-            Event::FocusLost if quick && focused => {
-                qlog("focus lost -> exit");
-                return Ok(false);
-            }
-            Event::FocusLost | Event::Resize(_, _) => {
-                mouse.reset_clicks();
-                continue;
-            }
-            _ => continue,
         };
         match action {
             Action::None => {}
@@ -2951,6 +3054,59 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn machine_with(name: &str, ids: &[&str]) -> Machine {
+        let mut m = Machine::placeholder(name);
+        m.workspaces = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Workspace {
+                workspace_id: id.to_string(),
+                number: i as u64 + 1,
+                label: id.to_string(),
+                cwd: String::new(),
+                panes: vec![],
+            })
+            .collect();
+        m
+    }
+
+    fn ws_ref(machine: &str, ws: &str) -> WsRef {
+        WsRef {
+            machine: machine.into(),
+            ws: ws.into(),
+        }
+    }
+
+    #[test]
+    fn workspaces_are_ordered_by_recency_across_machines() {
+        let machines = [
+            machine_with("Local", &["a", "b", "c"]),
+            machine_with("gx10", &["a", "x"]),
+        ];
+        let recency = [
+            ws_ref("gx10", "x"),
+            ws_ref("Local", "c"),
+            ws_ref("Local", "gone"),
+            ws_ref("Local", "a"),
+        ];
+        // all machines: recent first, then unvisited in machine order
+        assert_eq!(
+            mru_order(&machines, 0, &recency),
+            [(1, 1), (0, 2), (0, 0), (0, 1), (1, 0)]
+        );
+        // a machine tab keeps the same order within its scope
+        assert_eq!(mru_order(&machines, 1, &recency), [(0, 2), (0, 0), (0, 1)]);
+    }
+
+    #[test]
+    fn cycling_steps_between_workspace_headers_and_wraps() {
+        let headers = [0, 3, 7];
+        assert_eq!(cycle_target(&headers, 4, 1), Some(7)); // from a pane inside the 2nd
+        assert_eq!(cycle_target(&headers, 7, 1), Some(0));
+        assert_eq!(cycle_target(&headers, 1, -1), Some(7));
+        assert_eq!(cycle_target(&[], 0, 1), None);
+    }
 
     #[test]
     fn app_name_prefers_bin_path_then_goto_app() {

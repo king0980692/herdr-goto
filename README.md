@@ -30,6 +30,13 @@ built-in `goto` widget, extended with the things I kept wishing it had.
   `Tab`, or backwards with `Shift+Tab`. Wait uses Herdr's idle status. Pinned
   follows herdr-native's pinned agents in pin order. Pinned and Done use live
   results and refresh visible remote machines every second.
+- **Most recent first**: workspaces are listed by when you last used them,
+  across machines; ones never visited follow in machine order.
+- **Alt-tab** (`Alt+S` again while the picker is open): step through recent
+  workspaces, `Alt+Shift+S` to go back. Keep Option (or Command) down and the
+  workspace opens when you let go; otherwise press `Enter`. Release detection
+  asks macOS for the modifier state, so it works where the popup runs on the
+  Mac you are typing on.
 - **Last workspace** (`Ctrl-O`): bounce between the most recently used workspace
   and the current pane.
 - **Preview** (`F2`): the selected pane's recent output beside the tree.
@@ -82,6 +89,7 @@ height = "80%"
 | `Ctrl-←` / `Ctrl-→` | fold / unfold the tree |
 | `Page Up` / `Page Down`, `Home` / `End` | page through results, first / last result |
 | `Ctrl-O` | last-used workspace ⇄ current pane |
+| `Alt+S` / `Alt+Shift+S` | next / previous recent workspace; release the modifier to open |
 | `Tab` / `Shift+Tab` | cycle status groups forward / backward |
 | `F2` | toggle preview |
 | `Enter` | focus pane / workspace, open worktree |
