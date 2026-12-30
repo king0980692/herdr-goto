@@ -33,10 +33,12 @@ built-in `goto` widget, extended with the things I kept wishing it had.
 - **Most recent first**: workspaces are listed by when you last used them,
   across machines; ones never visited follow in machine order.
 - **Alt-tab** (`Alt+S` again while the picker is open): step through recent
-  workspaces, `Alt+Shift+S` to go back. Keep Option (or Command) down and the
-  workspace opens when you let go; otherwise press `Enter`. Release detection
-  asks macOS for the modifier state, so it works where the popup runs on the
-  Mac you are typing on.
+  workspaces, `Alt+Shift+S` to go back. With Option (or Command) still down
+  each step switches Herdr to that workspace right away; let go to stay
+  there, or press `Esc` to return to where you started. Without the modifier
+  held it only moves the cursor and `Enter` opens. The held modifier is read
+  from macOS, so the live switch works where the picker runs on the Mac you
+  are typing on.
 - **Last workspace** (`Ctrl-O`): bounce between the most recently used workspace
   and the current pane.
 - **Preview** (`F2`): the selected pane's recent output beside the tree.
@@ -89,12 +91,12 @@ height = "80%"
 | `Ctrl-←` / `Ctrl-→` | fold / unfold the tree |
 | `Page Up` / `Page Down`, `Home` / `End` | page through results, first / last result |
 | `Ctrl-O` | last-used workspace ⇄ current pane |
-| `Alt+S` / `Alt+Shift+S` | next / previous recent workspace; release the modifier to open |
+| `Alt+S` / `Alt+Shift+S` | next / previous recent workspace, switching live while the modifier is held |
 | `Tab` / `Shift+Tab` | cycle status groups forward / backward |
 | `F2` | toggle preview |
 | `Enter` | focus pane / workspace, open worktree |
 | `F1` | toggle key help |
-| `Esc` / `Ctrl-C` | close the picker |
+| `Esc` / `Ctrl-C` | close the picker (after a live switch: go back first) |
 
 Click a machine or group tab to change the scope. Click a row to select it, double-click
 to open it, or click a tree arrow to fold or unfold. Scroll with the mouse wheel

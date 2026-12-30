@@ -2475,7 +2475,7 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("Ctrl-O", "select the last-used workspace"),
     (
         "Alt+S / Alt+Shift+S",
-        "next / previous recent workspace; release to open",
+        "next / previous recent workspace, live while held",
     ),
     ("F2", "toggle pane preview"),
     ("Enter", "open the selected item"),
